@@ -69,7 +69,9 @@ single stage of a workflow. The available step commands include:
    * - ``calculate_boltzmann_weights``
      - Per-conformer Boltzmann weights from a calculated energy property.
    * - ``aggregate_conformer_properties``
-     - Aggregate per-conformer properties into per-state values.
+     - Aggregate per-conformer properties into per-state or per-reference values.
+   * - ``summarize``
+     - Write long and wide property/pKa summaries in each compound directory.
    * - ``collect``
      - Collect results into a single directory.
 
@@ -83,6 +85,10 @@ Every command accepts ``--help`` to print its own options:
    qm-atlas --help                 # global options and command list
    qm-atlas pipeline --help        # options for the pipeline command
    qm-atlas fast_conformers --help # options for an individual step
+
+Run ``qm-atlas collect --help`` for the collected directory layout and filenames.
+See :doc:`results_directory` for the working results directory, CSV schemas, and
+the distinction between local summaries and combined exports.
 
 Skipping already-computed work
 ------------------------------

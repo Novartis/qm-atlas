@@ -73,9 +73,10 @@ steps:
       relative_energy_property: "relative_energy"
       relative_energy_unit: "kcal/mol"
 
-  #    aggregation to get a strain energy per-state
+  #    aggregation to get a strain energy per reference conformation
   - command: aggregate_conformer_properties
     aggregate_options:
+      group_by: reference
       selection:
         source: reference_results
       properties:
@@ -83,3 +84,7 @@ steps:
           property_type: scalar
           operations:
             - operation: min
+
+  - command: summarize
+
+  - command: collect

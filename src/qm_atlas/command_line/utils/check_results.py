@@ -1,7 +1,5 @@
 import logging
 
-import pandas as pd
-
 from qm_atlas.command_line.base_config import worker_path_completed
 from qm_atlas.command_line.file_interface import compound_dir
 from qm_atlas.command_line.file_interface.submission_files import WorkerPath
@@ -140,26 +138,21 @@ def check_cosmotherm_calculation(
                 # check whole-molecule csv
                 cpd_name = cpd_dir.find_state_by_file(sdf_file)
                 whole_mol_csv = cpd_dir.molecule_csv
-                df = compound_dir.read_csv(whole_mol_csv)
+                property_df = cpd_dir.read_molecule_properties()
 
                 for prop in prop_config.get_property_names().values():
 
-                    if (
-                        compound_dir.STATE_COLUMN not in df.columns
-                        or cpd_name not in df[compound_dir.STATE_COLUMN].values
-                        or prop not in df.columns
-                    ):
+                    value = compound_dir.find_property_value(property_df, cpd_name, prop)
+                    if value is None:
                         log_lines.append(
                             f": {sdf_file.stem}: {prop_config.backend} misses {prop} for {cpd_name} in {whole_mol_csv}: Check log file {log_file}"
                         )
                         break
-                    else:
-                        value = df.loc[df[compound_dir.STATE_COLUMN] == cpd_name, prop].values[0]
-                        if pd.isna(value):  # check for NaN
-                            log_lines.append(
-                                f": {sdf_file.stem}: {prop_config.backend} has invalid value for {prop} for {cpd_name} in {whole_mol_csv}: Check log file {log_file}"
-                            )
-                            break
+                    if compound_dir.is_nan_property_value(value):
+                        log_lines.append(
+                            f": {sdf_file.stem}: {prop_config.backend} has invalid value for {prop} for {cpd_name} in {whole_mol_csv}: Check log file {log_file}"
+                        )
+                        break
                 else:
                     num_succeeded += 1
 

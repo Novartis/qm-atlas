@@ -8,16 +8,19 @@ external software runs.
 """
 
 import logging
+from pathlib import Path
 
+import pandas as pd
 import pytest
 import yaml
 from pydantic import BaseModel, ConfigDict
 
 from qm_atlas.command_line import pipeline
 from qm_atlas.command_line.base_config import SubmissionConfig
-from qm_atlas.command_line.file_interface import task_files
+from qm_atlas.command_line.file_interface import compound_dir, task_files
 from qm_atlas.command_line.pages import collect as collect_page
 from qm_atlas.command_line.pages import fast_conformers as fast_conformers_page
+from qm_atlas.tasks.common import ScalarProperty
 
 
 @pytest.fixture
@@ -182,6 +185,44 @@ def test_run_pipeline_dispatches_steps_in_order(tmp_path, monkeypatch, restore_l
 # ===========================================================================
 # main(): submit vs run routing
 # ===========================================================================
+
+
+def test_run_pipeline_summarize_step_uses_results_directory(tmp_path, restore_logging):
+    cpd = compound_dir.create_cpd_dir(tmp_path / "mol", create_new=True)
+    cpd.registry_handler.register_state("mol", "CCO", 0, cpd.input_dir / "mol.sdf")
+    cpd.add_properties_to_molecule_csv("mol", {"logp": ScalarProperty(1.5)})
+    pipeline.run_pipeline(
+        pipeline.PipelineConfig(results_directory=tmp_path, steps=[{"command": "summarize"}])
+    )
+    long_lines = (cpd.dir / compound_dir.CSV_SUMMARY_LONG_FILE).read_text().splitlines()
+    assert long_lines[1:] == ["mol,,logp,1.5"]
+    wide = pd.read_csv(cpd.dir / compound_dir.CSV_SUMMARY_WIDE_FILE)
+    assert wide["mol.logp"].tolist() == [1.5]
+
+
+@pytest.mark.parametrize(
+    "example",
+    ["property_calculation_workflow.yaml", "rescoss_properties.yaml", "rescoss_pka.yaml"],
+)
+def test_property_examples_summarize_all_results_before_collection(
+    example, tmp_path, restore_logging
+):
+    path = Path(__file__).resolve().parents[2] / "cli_examples" / example
+    steps = yaml.safe_load(path.read_text())["steps"]
+    assert [step["command"] for step in steps[-2:]] == ["summarize", "collect"]
+    cpd = compound_dir.create_cpd_dir(tmp_path / "mol", create_new=True)
+    cpd.registry_handler.register_state("mol", "CCO", 0, cpd.input_dir / "mol.sdf")
+    cpd.add_properties_to_molecule_csv(
+        "mol", {"logp": ScalarProperty(1.5), "another_result": ScalarProperty(3.0)}
+    )
+    cpd.add_pka_info(compound_dir.PkaInfo("ACID", 4.2, "cosmo", ["mol"], ["mol_A"]))
+    pipeline.run_pipeline(pipeline.PipelineConfig(results_directory=tmp_path, steps=steps[-2:]))
+    collected = tmp_path / "collected_results"
+    long = pd.read_csv(collected / "summary.csv")
+    assert set(long["Property_Name"]) == {"logp", "another_result"}
+    wide = pd.read_csv(collected / "summary_wide.csv")
+    assert wide["cosmo acidic pKa 1"].tolist() == [4.2]
+    assert not (collected / "all_properties.csv").exists()
 
 
 def test_main_routes_to_run_pipeline_when_not_submitting(tmp_path, monkeypatch):

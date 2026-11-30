@@ -676,3 +676,35 @@ def test_find_state_by_mol_no_match_raises():
         cpd_dir.find_state_by_mol(Chem.MolFromSmiles("c1ccccc1"))
 
     shutil.rmtree(tmp_path)
+
+
+def test_molecule_csv_long_schema_upserts_by_full_key(tmp_path):
+    cpd_dir = compound_dir.create_cpd_dir(tmp_path / "cpd", create_new=True)
+    for name in ("NA", "007"):
+        cpd_dir.registry_handler.register_state(name, "CCO", 0, cpd_dir.input_dir / f"{name}.sdf")
+    reference_id = cpd_dir.registry_handler.add_reference_input("NA").stem
+    scalar = calculated_properties.ScalarProperty
+    cpd_dir.add_properties_to_molecule_csv("NA", {"e": scalar(1.0)})
+    cpd_dir.add_properties_to_molecule_csv("NA", {"e": scalar(2.0)}, reference_id=reference_id)
+    cpd_dir.add_properties_to_molecule_csv(
+        "007", {"e": scalar(3.0), "label": calculated_properties.StringProperty("NA")}
+    )
+    cpd_dir.add_properties_to_molecule_csv(
+        "NA", {"e": scalar(float("nan"))}, reference_id=reference_id
+    )
+    cpd_dir.add_properties_to_molecule_csv("NA", {"e": scalar(4.0)})
+    assert cpd_dir.molecule_csv.read_text().splitlines() == [
+        "State_Name,Reference_ID,Property_Name,Property_Value",
+        "NA,,e,4.0",
+        f"NA,{reference_id},e,NaN",
+        "007,,e,3.0",
+        "007,,label,NA",
+    ]
+    table = cpd_dir.read_molecule_properties()
+    assert compound_dir.find_property_value(table, "NA", "e") == "4.0"
+    assert compound_dir.find_property_value(table, "NA", "e", reference_id) == "NaN"
+    assert compound_dir.find_property_value(table, "007", "label") == "NA"
+    with pytest.raises(ValueError, match="contains '.'"):
+        cpd_dir.add_properties_to_molecule_csv("NA", {"a.b": scalar(1.0)})
+    with pytest.raises(ValueError, match="not registered"):
+        cpd_dir.add_properties_to_molecule_csv("NA", {"e": scalar(1.0)}, reference_id="NA_ref_9")

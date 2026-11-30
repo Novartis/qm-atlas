@@ -120,8 +120,12 @@ def _source_files(
     cpd_dir: compound_dir.CpdDir,
     state_name: str,
     source: str,
+    reference_id: str | None = None,
 ) -> list[Path]:
-    """Return the pool of result files for *state_name* according to *source*."""
+    """Return the result pool, restricted to a reference's own results when specified."""
+    if reference_id is not None:
+        reference_input = cpd_dir.get_reference_input(state_name, reference_id)
+        return cpd_dir.get_reference_results(state_name, reference_input)
     if source == "reference_results":
         files: list[Path] = []
         for ref_input in cpd_dir.get_reference_inputs(state_name):
@@ -176,6 +180,7 @@ def select_result_files(
     cpd_dir: compound_dir.CpdDir,
     state_name: str,
     selection: ConformerSelection,
+    reference_id: str | None = None,
 ) -> list[Path]:
     """Return the result SDF files of *state_name* selected by *selection*.
 
@@ -183,11 +188,12 @@ def select_result_files(
         cpd_dir: The compound directory owning the state.
         state_name: The registered state to select conformers for.
         selection: The selection configuration.
+        reference_id: Restrict the pool and all relative filters to this reference.
 
     Returns:
         list[Path]: Selected result SDF files, in the original result order.
     """
-    files = _source_files(cpd_dir, state_name, selection.source)
+    files = _source_files(cpd_dir, state_name, selection.source, reference_id)
     if not selection.property_filters:
         return files
 

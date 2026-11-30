@@ -1,2 +1,3 @@
-State_Name,cosmo_logp,h2o_cosmo_delta_g
-glycine,-1.10997443,-9.95069151
+State_Name,Reference_ID,Property_Name,Property_Value
+glycine,,cosmo_logp,-1.10997443
+glycine,,h2o_cosmo_delta_g,-9.95069151

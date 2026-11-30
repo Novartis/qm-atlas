@@ -4,10 +4,10 @@ import json
 import shutil
 
 import numpy as np
-import pandas as pd
 import pytest
 from conftest import RESOURCES  # pylint: disable=import-error
 from context import create_homedir_tmp_path  # pylint: disable=import-error
+from pydantic import ValidationError
 from rdkit import Chem
 
 from qm_atlas.command_line.base_config import CalculationInput
@@ -25,7 +25,7 @@ from qm_atlas.command_line.pages.aggregate_conformer_properties import (
     main,
 )
 from qm_atlas.command_line.utils.conformer_selection import ConformerSelection, PropertyFilter
-from qm_atlas.tasks.common import AtomBasedProperty, ScalarProperty, TensorProperty
+from qm_atlas.tasks.common import AtomBasedProperty, ScalarProperty, StringProperty, TensorProperty
 
 GLYCINE_RESOURCE = RESOURCES / "cpd_dir_example" / "glycine"
 
@@ -53,9 +53,18 @@ def _sdf_scalar_values(files, property_name):
     return values
 
 
-def _molecule_row(cpd_dir):
-    mol_df = pd.read_csv(cpd_dir.molecule_csv)
-    return mol_df[mol_df[compound_dir.STATE_COLUMN] == "glycine"].iloc[0]
+def _molecule_row(cpd_dir, reference_id=""):
+    mol_df = compound_dir.read_property_table(cpd_dir.molecule_csv)
+    rows = mol_df[
+        (mol_df[compound_dir.STATE_COLUMN] == "glycine")
+        & (mol_df[compound_dir.REFERENCE_ID_COLUMN] == reference_id)
+    ]
+    return {
+        name: compound_dir.parse_property_value(value)
+        for name, value in zip(
+            rows[compound_dir.PROPERTY_NAME_COLUMN], rows[compound_dir.PROPERTY_VALUE_COLUMN]
+        )
+    }
 
 
 def _make_config(results_dir, options):
@@ -299,7 +308,7 @@ def test_representative_structure_carries_atom_based_mean(results_dir):
     np.testing.assert_allclose(read_back, expected_mean)
 
 
-def test_missing_property_is_skipped(results_dir):
+def test_missing_property_writes_nan(results_dir):
     cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
     main(
         config=_make_config(
@@ -310,8 +319,113 @@ def test_missing_property_is_skipped(results_dir):
         )
     )
 
-    mol_df = pd.read_csv(cpd_dir.molecule_csv)
-    assert "not_a_real_property_mean" not in mol_df.columns
+    assert np.isnan(_molecule_row(cpd_dir)["not_a_real_property_mean"])
+
+
+def _add_reference(cpd_dir, result_files):
+    reference_input = cpd_dir.registry_handler.add_reference_input("glycine")
+    for source_file in result_files:
+        target = cpd_dir.registry_handler.add_reference_result("glycine", reference_input)
+        shutil.copyfile(source_file, target)
+    return reference_input.stem
+
+
+def _reference_files(cpd_dir, reference_id):
+    return cpd_dir.get_reference_results(
+        "glycine", cpd_dir.get_reference_input("glycine", reference_id)
+    )
+
+
+def test_reference_grouping_filters_within_each_reference(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    state_files = cpd_dir.get_result_files("glycine", include_references=False)
+    ref1 = _add_reference(cpd_dir, state_files[:2])
+    ref2 = _add_reference(cpd_dir, [])
+    main(
+        config=_make_config(
+            results_dir,
+            AggregateConformerPropertiesOptions(
+                group_by="reference",
+                selection=ConformerSelection(
+                    source="reference_results",
+                    property_filters=[PropertyFilter(property_name=ENERGY, keep_lowest=1)],
+                ),
+                properties=[
+                    PropertyAggregationSpec(property_name=HOMO, operations=[MinAggregation()])
+                ],
+            ),
+        )
+    )
+    output = f"{HOMO}_min"
+    for reference_id in ("glycine_ref_0", ref1):
+        files = _reference_files(cpd_dir, reference_id)
+        lowest = int(np.argmin(_sdf_scalar_values(files, ENERGY)))
+        expected = _sdf_scalar_values(files, HOMO)[lowest]
+        assert _molecule_row(cpd_dir, reference_id)[output] == pytest.approx(expected)
+    assert np.isnan(_molecule_row(cpd_dir, ref2)[output])
+    assert output not in _molecule_row(cpd_dir)
+
+
+def test_reference_grouping_requires_reference_results_source():
+    with pytest.raises(ValidationError, match="reference_results"):
+        AggregateConformerPropertiesOptions(
+            group_by="reference", properties=[PropertyAggregationSpec(property_name=HOMO)]
+        )
+
+
+def test_missing_weight_only_invalidates_weighted_operation(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    files = cpd_dir.get_result_files("glycine")
+    for sdf_file in files[1:]:
+        cpd_dir.add_properties_to_sdf(sdf_file, {"test_weight": ScalarProperty(1.0)})
+    operations = [MeanAggregation(), BoltzmannMeanAggregation(weight_property="test_weight")]
+    main(
+        config=_make_config(
+            results_dir,
+            AggregateConformerPropertiesOptions(
+                properties=[PropertyAggregationSpec(property_name=HOMO, operations=operations)],
+            ),
+        )
+    )
+    row = _molecule_row(cpd_dir)
+    assert row[f"{HOMO}_mean"] == pytest.approx(float(np.mean(_sdf_scalar_values(files, HOMO))))
+    assert np.isnan(row[f"{HOMO}_boltzmann_mean"])
+
+
+def test_reference_representatives_use_own_geometry(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    ref1 = _add_reference(
+        cpd_dir, cpd_dir.get_result_files("glycine", include_references=False)[:1]
+    )
+    options = AggregateConformerPropertiesOptions(
+        group_by="reference",
+        selection=ConformerSelection(source="reference_results"),
+        properties=[PropertyAggregationSpec(property_name=HOMO)],
+        representative_structure=RepresentativeStructureOptions(
+            enabled=True,
+            geometry_selection=ConformerSelection(
+                property_filters=[PropertyFilter(property_name=ENERGY, keep_lowest=1)]
+            ),
+        ),
+    )
+    aggregate_conformer_properties.run_job(cpd_dir, options)
+    aggregate_conformer_properties.run_job(cpd_dir, options)
+    for reference_id in ("glycine_ref_0", ref1):
+        own_stems = {f.stem for f in _reference_files(cpd_dir, reference_id)}
+        representative = cpd_dir.extract_mol(cpd_dir.dir / f"{reference_id}_representative.sdf")
+        assert representative.GetProp("Representative_Geometry_Source") in own_stems
+        assert (
+            representative.GetProp(compound_dir.REPRESENTATIVE_REFERENCE_PROPERTY) == reference_id
+        )
+    assert not (cpd_dir.dir / "glycine_representative.sdf").exists()
+    colliding = AggregateConformerPropertiesOptions(
+        properties=[PropertyAggregationSpec(property_name=HOMO)],
+        representative_structure=RepresentativeStructureOptions(
+            enabled=True, output_suffix="_ref_0_representative"
+        ),
+    )
+    with pytest.raises(ValueError, match="refusing to overwrite"):
+        aggregate_conformer_properties.run_job(cpd_dir, colliding)
 
 
 def test_operations_deserialized_from_dicts():
@@ -363,3 +477,100 @@ def test_config_roundtrip(config_roundtrip):
     assert [p["property_type"] for p in props] == ["scalar", "tensor"]
     assert [o["operation"] for o in props[0]["operations"]] == ["boltzmann_mean", "min"]
     assert props[0]["operations"][0]["weight_property"] == "w"
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [
+        [
+            PropertyAggregationSpec(
+                property_name=ENERGY,
+                operations=[
+                    MinAggregation(output_suffix="_result"),
+                    MaxAggregation(output_suffix="_result"),
+                ],
+            )
+        ],
+        [
+            PropertyAggregationSpec(
+                property_name="a", operations=[MeanAggregation(output_suffix="_x")]
+            ),
+            PropertyAggregationSpec(
+                property_name="a_x", operations=[MeanAggregation(output_suffix="")]
+            ),
+        ],
+    ],
+)
+def test_duplicate_aggregate_output_names_rejected(properties):
+    with pytest.raises(ValidationError, match="unique"):
+        AggregateConformerPropertiesOptions(properties=properties)
+
+
+def test_malformed_tensor_contributor_is_omitted(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    files = cpd_dir.get_result_files("glycine")
+    vectors = [[float(i), 1.0] for i in range(len(files))]
+    for sdf_file, vector in zip(files, vectors):
+        cpd_dir.add_properties_to_sdf(sdf_file, {"vec": TensorProperty(vector)})
+    cpd_dir.add_properties_to_sdf(files[0], {"vec": StringProperty('["bad", 2]')})
+    main(
+        config=_make_config(
+            results_dir,
+            AggregateConformerPropertiesOptions(
+                properties=[PropertyAggregationSpec(property_name="vec", property_type="tensor")],
+            ),
+        )
+    )
+    expected = np.mean(np.array(vectors[1:]), axis=0).tolist()
+    assert json.loads(_molecule_row(cpd_dir)["vec_mean"]) == pytest.approx(expected)
+
+
+def test_failed_compound_exits_with_failure(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    cpd_dir.molecule_csv.write_text("State_Name,Value\nglycine,1\n")
+    options = AggregateConformerPropertiesOptions(
+        properties=[PropertyAggregationSpec(property_name=HOMO)]
+    )
+    with pytest.raises(SystemExit):
+        main(config=_make_config(results_dir, options))
+
+
+def _representative_options(**energy_filter):
+    return AggregateConformerPropertiesOptions(
+        properties=[PropertyAggregationSpec(property_name="e")],
+        representative_structure=RepresentativeStructureOptions(
+            enabled=True,
+            geometry_selection=ConformerSelection(
+                property_filters=[PropertyFilter(property_name=ENERGY, **energy_filter)]
+            ),
+        ),
+    )
+
+
+def test_representative_rerun_writes_nan_for_unavailable_aggregate(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    files = cpd_dir.get_result_files("glycine")
+    representative_file = cpd_dir.dir / "glycine_representative.sdf"
+    options = _representative_options(keep_lowest=1)
+    for sdf_file in files:
+        cpd_dir.add_properties_to_sdf(sdf_file, {"e": ScalarProperty(5.0)})
+    aggregate_conformer_properties.run_job(cpd_dir, options)
+    assert cpd_dir.extract_mol(representative_file).GetDoubleProp("e_mean") == pytest.approx(5.0)
+    for sdf_file in files:
+        cpd_dir.add_properties_to_sdf(sdf_file, {"e": StringProperty("unavailable")})
+    aggregate_conformer_properties.run_job(cpd_dir, options)
+    assert np.isnan(cpd_dir.extract_mol(representative_file).GetDoubleProp("e_mean"))
+
+
+def test_representative_without_geometry_removes_only_owned_file(results_dir):
+    cpd_dir = compound_dir.create_cpd_dir(results_dir / "glycine")
+    representative_file = cpd_dir.dir / "glycine_representative.sdf"
+    aggregate_conformer_properties.run_job(cpd_dir, _representative_options(keep_lowest=1))
+    assert representative_file.exists()
+    no_geometry = _representative_options(min_value=1e9)
+    aggregate_conformer_properties.run_job(cpd_dir, no_geometry)
+    assert not representative_file.exists()
+    shutil.copyfile(cpd_dir.get_result_files("glycine")[0], representative_file)
+    with pytest.raises(ValueError, match="refusing to overwrite or remove"):
+        aggregate_conformer_properties.run_job(cpd_dir, no_geometry)
+    assert representative_file.exists()

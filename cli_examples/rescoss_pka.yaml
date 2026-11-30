@@ -64,3 +64,9 @@ steps:
     cosmo_pka_options:
       mode: macro
       solvent_name: h2o
+
+  # Include all stored state/reference properties and both pKa calculation methods.
+  # pKa transitions appear in summary_wide.csv and the detailed pKa table.
+  - command: summarize
+
+  - command: collect

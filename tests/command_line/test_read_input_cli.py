@@ -10,12 +10,18 @@ Tests cover:
 
 import shutil
 
+import pandas as pd
 import pytest
 from conftest import RESOURCES  # pylint: disable=import-error
 from context import create_homedir_tmp_path  # pylint: disable=import-error
 from rdkit import Chem
 
-from qm_atlas.command_line.file_interface.input_file import InputConfig
+from qm_atlas.command_line.file_interface.input_file import (
+    INPUT_KIND_STATE,
+    INPUT_TABLE_FILE,
+    InputConfig,
+    append_input_table,
+)
 from qm_atlas.command_line.pages import read_input
 from qm_atlas.command_line.pages.read_input import ReadInputConfig, run, setup_logging
 
@@ -955,6 +961,130 @@ def test_detect_states_complex_histidine_all_grouped(temp_work_dir):
     assert expected_states.issubset(
         registered
     ), f"Expected all histidine states to be registered, got {registered}"
+
+
+def _read_input_table(results_dir):
+    return pd.read_csv(results_dir / INPUT_TABLE_FILE, dtype=str, keep_default_na=False)
+
+
+def test_input_table_traces_every_occurrence(temp_work_dir):
+    results_dir = temp_work_dir / "results"
+    first = temp_work_dir / "first.sdf"
+    second = temp_work_dir / "second.sdf"
+    with Chem.SDWriter(str(first)) as writer:
+        for smiles, name in (
+            (SMILES_ETHANE, "eth one"),
+            (SMILES_ETHANE, "eth.two"),
+            (SMILES_PROPANE, "pro.pane"),
+        ):
+            mol = Chem.MolFromSmiles(smiles)
+            mol.SetProp("_Name", name)
+            writer.write(mol)
+    with open(first, "a", encoding="utf-8") as handle:
+        handle.write("broken\n\n\nnot a counts line\nM  END\n$$$$\n")
+    with Chem.SDWriter(str(second)) as writer:
+        mol = Chem.MolFromSmiles(SMILES_ETHANE)
+        mol.SetProp("_Name", "eth_three")
+        writer.write(mol)
+    run(ReadInputConfig(input_file=[first, second], results_directory=results_dir))
+    table = _read_input_table(results_dir)
+    assert table["Input_Kind"].tolist() == ["state"] * 5
+    assert table["Source_File"].tolist() == [str(first.resolve())] * 4 + [str(second.resolve())]
+    assert table["Source_Record"].tolist() == ["1", "2", "3", "4", "1"]
+    assert table["Original_Name"].tolist() == ["eth one", "eth.two", "pro.pane", "", "eth_three"]
+    assert table["Normalized_Name"].tolist() == ["eth_one", "eth.two", "pro.pane", "", "eth_three"]
+    assert table["State_Name"].tolist() == ["eth_one", "eth_one", "", "", "eth_three"]
+    assert table["Compound_Directory"].tolist() == ["eth_one", "eth_one", "", "", "eth_three"]
+    assert table["Status"].tolist() == [
+        "registered",
+        "registered",
+        "rejected",
+        "unreadable",
+        "registered",
+    ]
+    assert "reserved character" in table["Error"][2]
+    assert not (results_dir / "pro.pane").exists()
+    mols = list(Chem.SDMolSupplier(str(results_dir / "eth_one" / "input" / "eth_one.sdf")))
+    assert len(mols) == 2
+
+
+def test_reimport_reuses_state_and_rejects_conflicting_chemistry(temp_work_dir):
+    results_dir = temp_work_dir / "results"
+    sdf = temp_work_dir / "ethane.sdf"
+    with Chem.SDWriter(str(sdf)) as writer:
+        mol = Chem.MolFromSmiles(SMILES_ETHANE)
+        mol.SetProp("_Name", "ethane")
+        writer.write(mol)
+    config = ReadInputConfig(input_file=[sdf], results_directory=results_dir)
+    run(config)
+    registry = results_dir / "ethane" / "registry.json"
+    input_sdf = results_dir / "ethane" / "input" / "ethane.sdf"
+    registry_before, input_before = registry.read_text(), input_sdf.read_text()
+    run(config)
+    conflict = temp_work_dir / "conflict.csv"
+    conflict.write_text(f"name,smiles\nethane,{SMILES_PROPANE}\n")
+    with pytest.raises(ValueError, match="Conflicting chemistry"):
+        run(ReadInputConfig(input_file=[conflict], results_directory=results_dir))
+    assert registry.read_text() == registry_before
+    assert input_sdf.read_text() == input_before
+    table = _read_input_table(results_dir)
+    assert table["Status"].tolist() == ["registered", "reused", "conflict"]
+    assert table["State_Name"].tolist() == ["ethane", "ethane", ""]
+    assert table["Source_Record"].tolist() == ["1", "1", "1"]
+
+
+def test_input_table_rejects_unexpected_header(temp_work_dir):
+    table = temp_work_dir / INPUT_TABLE_FILE
+    table.write_text("Name,Status\nold,registered\n")
+    with pytest.raises(ValueError, match="expected"):
+        append_input_table(temp_work_dir, INPUT_KIND_STATE, [])
+    assert table.read_text() == "Name,Status\nold,registered\n"
+
+
+def test_csv_identities_stay_text_and_missing_smiles_is_traced(temp_work_dir):
+    results_dir = temp_work_dir / "results"
+    csv_file = temp_work_dir / "ids.csv"
+    csv_file.write_text(
+        f"name,smiles,parent\n007,{SMILES_ETHANE},NA\nNA,{SMILES_PROPANE},NA\nmissing,,NA\n"
+    )
+    result = run(
+        ReadInputConfig(
+            input_file=[csv_file],
+            results_directory=results_dir,
+            input_config=InputConfig(parent_col="parent"),
+        )
+    )
+    assert set(result) == {"NA"}
+    table = _read_input_table(results_dir)
+    assert table["Source_Record"].tolist() == ["1", "2", "3"]
+    assert table["Original_Name"].tolist() == ["007", "NA", "missing"]
+    assert table["State_Name"].tolist() == ["007", "NA", ""]
+    assert table["Compound_Directory"].tolist() == ["NA", "NA", ""]
+    assert table["Status"].tolist() == ["registered", "registered", "unreadable"]
+
+
+def test_repeated_names_within_one_import_reuse_or_conflict(temp_work_dir):
+    results_dir = temp_work_dir / "results"
+    csv_file = temp_work_dir / "repeats.csv"
+    csv_file.write_text(
+        f"name,smiles\ndup,{SMILES_ETHANE}\ndup,{SMILES_ETHANE}\n"
+        f"dup,{SMILES_PROPANE}\nok,{SMILES_BUTANE}\n"
+    )
+    with pytest.raises(ValueError, match="Conflicting chemistry"):
+        run(ReadInputConfig(input_file=[csv_file], results_directory=results_dir))
+    table = _read_input_table(results_dir)
+    assert table["Status"].tolist() == ["registered", "reused", "conflict", "registered"]
+    assert (results_dir / "ok").is_dir()
+
+
+def test_create_compound_directories_raises_on_conflict_without_provenance(temp_work_dir):
+    mols = []
+    for smiles in (SMILES_ETHANE, SMILES_PROPANE):
+        mol = Chem.MolFromSmiles(smiles)
+        mol.SetProp("_Name", "same")
+        mols.append(mol)
+    with pytest.raises(ValueError, match="Conflicting chemistry"):
+        read_input.create_compound_directories(mols, temp_work_dir)
 
 
 def test_config_roundtrip(config_roundtrip, tmp_path):

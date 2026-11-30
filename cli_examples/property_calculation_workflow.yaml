@@ -23,6 +23,8 @@
 ##                                  COSMO-RS energies.
 ##   7. aggregate_conformer_properties — Boltzmann-weighted averages of the
 ##                                  per-conformer properties (Fukui, NMR).
+##   8. summarize, collect          — export all stored state/reference properties
+##                                  and pKas as summary.csv and summary_wide.csv.
 ##
 ## To run this pipeline, you can use the following command, which injects the
 ## input file and results directory:
@@ -140,3 +142,9 @@ steps:
           operations:
             - operation: boltzmann_mean
               weight_property: "boltzmann_weight"
+
+  # Include all stored state/reference properties, including the aggregates above.
+  # Other conformer-only properties remain in the conformer table and SDFs.
+  - command: summarize
+
+  - command: collect

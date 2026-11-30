@@ -124,62 +124,100 @@ def _find_cpd_dirs(results_dir: Path) -> list[compound_dir.CpdDir]:
     return cpd_dirs
 
 
-def _matches(cpd_dir: compound_dir.CpdDir, mol: Chem.Mol, *, allow_stereo_fallback: bool) -> bool:
-    """True if *cpd_dir* has a registered state chemically matching *mol*."""
-    try:
-        cpd_dir.find_state_by_mol(mol, allow_stereo_fallback=allow_stereo_fallback)
-    except ValueError:
-        return False
-    return True
-
-
-def _find_owning_cpd_dir(
+def _find_owning_states(
     cpd_dirs: list[compound_dir.CpdDir], mol: Chem.Mol
-) -> compound_dir.CpdDir | None:
-    """Return the single compound directory chemically matching *mol*.
-
-    An exact isomeric SMILES match is preferred: only when no directory matches
-    exactly is the stereo-insensitive fallback consulted. This prevents a
-    stereo-insensitive collision with a sibling stereoisomer (e.g. an epimer
-    registered as a separate compound) from masking a perfect match. Returns
-    ``None`` when zero or more than one directory matches at the chosen tier, so
-    the caller can skip ambiguous molecules loudly.
-    """
+) -> list[tuple[compound_dir.CpdDir, str]]:
+    """Return all registered exact matches, falling back to stereo-insensitive matches."""
+    registries = [(cpd_dir, cpd_dir.registry_handler.get_registry()) for cpd_dir in cpd_dirs]
+    exact_smiles = compound_dir.canonical_smiles(mol)
     exact = [
-        cpd_dir for cpd_dir in cpd_dirs if _matches(cpd_dir, mol, allow_stereo_fallback=False)
+        (cpd_dir, name)
+        for cpd_dir, registry in registries
+        for name, entry in registry.items()
+        if entry.smiles == exact_smiles
     ]
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        return None
-
+    if exact:
+        return exact
+    flat_smiles = compound_dir.stereo_insensitive_smiles(mol)
     fallback = [
-        cpd_dir for cpd_dir in cpd_dirs if _matches(cpd_dir, mol, allow_stereo_fallback=True)
+        (cpd_dir, name)
+        for cpd_dir, registry in registries
+        for name, entry in registry.items()
+        if compound_dir.stereo_insensitive_from_smiles(entry.smiles) == flat_smiles
     ]
-    if len(fallback) == 1:
-        return fallback[0]
-    return None
+    if fallback:
+        _logger.warning(
+            f"No exact SMILES match for '{exact_smiles}'; using stereo-insensitive "
+            f"matches {[f'{cpd_dir.cpd_name}/{name}' for cpd_dir, name in fallback]}."
+        )
+    return fallback
 
 
-def register_reference_conformers(results_dir: Path, reference_conformers: list[Chem.Mol]):
+def register_reference_conformers(
+    results_dir: Path,
+    reference_conformers: list[Chem.Mol],
+    occurrences: list[input_file.InputOccurrence] | None = None,
+) -> list[input_file.InputOccurrence]:
+    """Register every occurrence as a new reference, disambiguating chemical matches by name."""
+    if occurrences is None:
+        occurrences = []
+        for mol in reference_conformers:
+            name = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
+            normalized_name = input_file.make_name_compatible(name)
+            occurrences.extend(
+                input_file.InputOccurrence(
+                    None, None, name, normalized_name, mol=mol, conf_id=conf_id
+                )
+                for conf_id in compound_dir.get_conf_ids(mol)
+            )
 
     cpd_dirs = _find_cpd_dirs(results_dir)
-
-    for mol in reference_conformers:
-        mol_name = mol.GetProp("_Name") if mol.HasProp("_Name") else "Unknown"
-        cpd_dir = _find_owning_cpd_dir(cpd_dirs, mol)
-        if cpd_dir is None:
-            _logger.error(
-                f"Molecule {mol_name} could not be matched to exactly one compound "
-                f"directory. Skipping registration."
-            )
+    candidates_by_mol: dict[int, list[tuple[compound_dir.CpdDir, str]]] = {}
+    for occurrence in occurrences:
+        if occurrence.status or occurrence.mol is None:
             continue
-        conf_ids = compound_dir.get_conf_ids(mol)
-        for conf_id in conf_ids:
-            ref_file = cpd_dir.add_reference_input(mol, conf_id=conf_id)
-            _logger.info(
-                f"Registered reference conformer for molecule {mol_name} in file {ref_file}"
+        key, name = id(occurrence.mol), occurrence.normalized_name
+        if key not in candidates_by_mol:
+            candidates_by_mol[key] = _find_owning_states(cpd_dirs, occurrence.mol)
+        candidates = candidates_by_mol[key]
+        named = [c for c in candidates if name in (c[0].cpd_name, c[1])]
+        if len(candidates) > 1 and len(named) == 1:
+            candidates = named
+        if len(candidates) != 1:
+            matches = [f"{cpd_dir.cpd_name}/{state}" for cpd_dir, state in candidates]
+            error = (
+                f"Reference conformer '{name}' matches {matches or 'no registered state'}; "
+                f"it must match exactly one state (use its exact compound or state name)."
             )
+            _logger.error(
+                f"{error} Source: {occurrence.source_file}, record {occurrence.source_record}."
+            )
+            occurrence.mark(input_file.STATUS_UNMAPPED, error)
+            continue
+
+        cpd_dir, state_name = candidates[0]
+        if occurrence.record_mol is not None:
+            ref_mol, conf_id = occurrence.record_mol, occurrence.record_mol.GetConformer().GetId()
+        else:
+            ref_mol, conf_id = occurrence.mol, occurrence.conf_id
+        try:
+            ref_file = cpd_dir.add_reference_input(
+                ref_mol,
+                conf_id=conf_id,
+                state_name=state_name,
+                input_name=occurrence.original_name or name,
+            )
+        except (OSError, ValueError) as e:
+            error = f"Failed to register reference '{name}' for state '{state_name}': {e}"
+            _logger.error(error)
+            occurrence.mark(input_file.STATUS_FAILED, error)
+            continue
+        occurrence.compound_directory = cpd_dir.cpd_name
+        occurrence.state_name = state_name
+        occurrence.reference_id = ref_file.stem
+        occurrence.mark(input_file.STATUS_REGISTERED)
+        _logger.info(f"Registered reference conformer {name} in file {ref_file}")
+    return occurrences
 
 
 def main(
@@ -208,9 +246,17 @@ def main(
         require_3d=True,
     )
 
-    reference_conformers = input_file.read_all_molecules(config.input_file, input_config)
+    occurrences: list[input_file.InputOccurrence] = []
+    reference_conformers = input_file.read_all_molecules(
+        config.input_file, input_config, occurrences=occurrences, per_occurrence=True
+    )
     register_reference_conformers(
-        config.results_directory, reference_conformers=reference_conformers
+        config.results_directory,
+        reference_conformers=reference_conformers,
+        occurrences=occurrences,
+    )
+    input_file.append_input_table(
+        config.results_directory, input_file.INPUT_KIND_REFERENCE, occurrences
     )
 
 

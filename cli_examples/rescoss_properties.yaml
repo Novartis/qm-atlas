@@ -51,3 +51,9 @@ steps:
         - backend: "cosmo_descriptors"
           solvent_name: "decadiene"
         - backend: "cosmo_psa"
+
+  # Export all stored state/reference properties without filtering their names.
+  # Per-conformer descriptors and PSA remain in the conformer table and SDFs.
+  - command: summarize
+
+  - command: collect

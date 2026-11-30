@@ -1,7 +1,10 @@
+import csv
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
+from filelock import FileLock
 from pandas.errors import ParserError
 from pydantic import BaseModel, Field
 from rdkit import Chem
@@ -21,6 +24,92 @@ DEFAULT_SEP = ","
 # sharing the same value are registered as multiple states in a single
 # compound directory whose name equals this key.
 PARENT_KEY_PROP = "_qm_atlas_parent_key"
+REJECTION_REASON_PROP = "_qm_atlas_rejection_reason"
+INPUT_TABLE_FILE = "input_table.csv"
+INPUT_TABLE_COLUMNS = (
+    "Input_Kind",
+    "Source_File",
+    "Source_Record",
+    "Original_Name",
+    "Normalized_Name",
+    "Compound_Directory",
+    "State_Name",
+    "Reference_ID",
+    "Status",
+    "Error",
+)
+INPUT_KIND_STATE = "state"
+INPUT_KIND_REFERENCE = "reference"
+STATUS_REGISTERED = "registered"
+STATUS_REUSED = "reused"
+STATUS_REJECTED = "rejected"
+STATUS_UNREADABLE = "unreadable"
+STATUS_UNMAPPED = "unmapped"
+STATUS_CONFLICT = "conflict"
+STATUS_FAILED = "failed"
+
+
+@dataclass
+class InputOccurrence:
+    """Provenance of one original input record or unreadable input source.
+
+    ``mol``/``conf_id`` locate the record in the (possibly merged) molecule;
+    ``record_mol`` keeps a merged record's own molecule, name, and metadata.
+    """
+
+    source_file: Path | None
+    source_record: int | None = None
+    original_name: str = ""
+    normalized_name: str = ""
+    compound_directory: str = ""
+    state_name: str = ""
+    reference_id: str = ""
+    status: str = ""
+    error: str = ""
+    mol: Chem.Mol | None = field(default=None, repr=False)
+    conf_id: int | None = None
+    record_mol: Chem.Mol | None = field(default=None, repr=False)
+
+    def mark(self, status: str, error: str = "") -> None:
+        self.status, self.error = status, error
+
+    def to_row(self, input_kind: str) -> list[str]:
+        values = [
+            input_kind,
+            self.source_file,
+            self.source_record,
+            self.original_name,
+            self.normalized_name,
+            self.compound_directory,
+            self.state_name,
+            self.reference_id,
+            self.status,
+            self.error,
+        ]
+        return ["" if value is None else str(value) for value in values]
+
+
+def append_input_table(
+    results_dir: Path, input_kind: str, occurrences: list[InputOccurrence]
+) -> Path:
+    """Append provenance under a file lock, creating the header when absent."""
+    table = Path(results_dir) / INPUT_TABLE_FILE
+    with FileLock(table.with_suffix(".csv.lock")):
+        is_new = not table.is_file() or table.stat().st_size == 0
+        if not is_new:
+            with open(table, newline="", encoding="utf-8") as handle:
+                header = next(csv.reader(handle), [])
+            if header != list(INPUT_TABLE_COLUMNS):
+                raise ValueError(
+                    f"Input table {table} has columns {header}; expected "
+                    f"{list(INPUT_TABLE_COLUMNS)}. Move it aside before importing."
+                )
+        with open(table, "a", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            if is_new:
+                writer.writerow(INPUT_TABLE_COLUMNS)
+            writer.writerows(occurrence.to_row(input_kind) for occurrence in occurrences)
+    return table
 
 
 class InputConfig(BaseModel):
@@ -148,6 +237,7 @@ def validate_and_filter_molecules(
         if reason is not None:
             mol_name = mol.GetProp("_Name") if mol.HasProp("_Name") else "Unknown"
             _logger.warning(f"Ignoring molecule {mol_name}: {reason}")
+            mol.SetProp(REJECTION_REASON_PROP, str(reason))
             continue
 
         valid_mols.append(mol)
@@ -256,6 +346,7 @@ def detect_and_assign_parent_keys(mols: list[Chem.Mol]) -> list[Chem.Mol]:
 def read_input_sdf(
     sdf_file: Path,
     parent_property: str | None = None,
+    occurrences: list[InputOccurrence] | None = None,
 ) -> list[Chem.Mol]:
     """reads in an sdf file with mulitple conformers provided for each molecule.
         Recognizing that a new entry in the sdf file is a different conformation
@@ -277,15 +368,21 @@ def read_input_sdf(
     path_str = str(sdf_file.resolve())
     mol_from_smiles = dict()
     name_from_smiles = dict()
+    records: list[InputOccurrence] = [] if occurrences is None else occurrences
+    first_record = len(records)
 
     try:
         with Chem.SDMolSupplier(path_str, removeHs=False, sanitize=False) as supplier:
             for idx, mol in enumerate(supplier):
+                occurrence = InputOccurrence(sdf_file.resolve(), source_record=idx + 1)
+                records.append(occurrence)
                 if mol is None:
                     _logger.error(f"Could not parse record {idx} in {sdf_file}; skipping it.")
+                    occurrence.mark(STATUS_UNREADABLE, "Could not parse SDF record")
                     continue
 
-                record_name = mol.GetProp("_Name") if has_name(mol) else f"{sdf_file.stem}:{idx}"
+                occurrence.original_name = mol.GetProp("_Name") if has_name(mol) else ""
+                record_name = occurrence.original_name or f"{sdf_file.stem}:{idx}"
                 try:
                     sanitize_mol(mol)
                 except Chem.rdchem.MolSanitizeException as exc:
@@ -293,26 +390,25 @@ def read_input_sdf(
                         f"Could not sanitize record {record_name} (index {idx}) in "
                         f"{sdf_file}: {exc}. Skipping this compound."
                     )
+                    occurrence.mark(STATUS_UNREADABLE, f"Could not sanitize SDF record: {exc}")
                     continue
 
+                new_mol_name = make_name_compatible(record_name)
+                occurrence.normalized_name = new_mol_name
                 smiles = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
                 if smiles in mol_from_smiles:
-
-                    mol_from_smiles[smiles].AddConformer(mol.GetConformer(), assignId=True)
+                    occurrence.mol = mol_from_smiles[smiles]
+                    occurrence.conf_id = occurrence.mol.AddConformer(
+                        mol.GetConformer(), assignId=True
+                    )
+                    occurrence.record_mol = mol
                     prev_name = name_from_smiles[smiles]
-                    if mol.HasProp("_Name") and mol.GetProp("_Name") != prev_name:
+                    if new_mol_name != prev_name:
                         _logger.warning(
-                            f"Structures {mol.GetProp('_Name')} and {prev_name} are identical. Merged with name {prev_name}"
+                            f"Structures {new_mol_name} and {prev_name} are identical. Merged with name {prev_name}"
                         )
                     continue
 
-                # set name and make it compatible with the workflow expectations
-                if not has_name(mol):
-                    filename = sdf_file.stem
-                    mol_name = f"{filename}:{idx}"
-                else:
-                    mol_name = mol.GetProp("_Name")
-                new_mol_name = make_name_compatible(mol_name)
                 mol.SetProp("_Name", new_mol_name)
 
                 if parent_property is not None:
@@ -328,12 +424,26 @@ def read_input_sdf(
 
                 mol_from_smiles[smiles] = mol
                 name_from_smiles[smiles] = new_mol_name
+                occurrence.mol = mol
+                occurrence.conf_id = mol.GetConformer().GetId()
 
     except OSError:
-        _logger.error(f"Could not read sdf file {sdf_file}. Please check the file and try again.")
+        error = f"Could not read sdf file {sdf_file}. Please check the file and try again."
+        _logger.error(error)
+        for occurrence in records[first_record:]:
+            occurrence.mark(STATUS_UNREADABLE, error)
+        if len(records) == first_record:
+            records.append(
+                InputOccurrence(sdf_file.resolve(), status=STATUS_UNREADABLE, error=error)
+            )
         return list()
 
     return list(mol_from_smiles.values())
+
+
+def _cell(value) -> str:
+    """Treat omitted cells in short CSV rows as empty text."""
+    return value if isinstance(value, str) else ""
 
 
 def read_input_csv(
@@ -342,6 +452,7 @@ def read_input_csv(
     col_smiles: str = COL_SMILES,
     sep: str = DEFAULT_SEP,
     parent_col: str | None = None,
+    occurrences: list[InputOccurrence] | None = None,
 ) -> list[Chem.Mol]:
     """Read CSV file and return a list of RDKit molecule objects.
 
@@ -362,28 +473,43 @@ def read_input_csv(
         usecols.append(parent_col)
 
     try:
-        mol_df: pd.DataFrame = pd.read_csv(file, usecols=usecols, **options)  # type: ignore
+        mol_df: pd.DataFrame = pd.read_csv(  # type: ignore
+            file, usecols=usecols, dtype=str, keep_default_na=False, **options
+        )
     except (FileNotFoundError, ValueError, UnicodeDecodeError, ParserError) as e:
         _logger.error(f"Error reading CSV file {file}: {e}")
+        if occurrences is not None:
+            occurrences.append(
+                InputOccurrence(Path(file).resolve(), status=STATUS_UNREADABLE, error=str(e))
+            )
         return list()
 
     mols = []
-    for _, row in mol_df.iterrows():
-        mol = Chem.MolFromSmiles(row[col_smiles])
+    for record, (_, row) in enumerate(mol_df.iterrows(), start=1):
+        name = _cell(row[col_name])
+        smiles = _cell(row[col_smiles]).strip()
+        occurrence = InputOccurrence(Path(file).resolve(), record, name)
+        if occurrences is not None:
+            occurrences.append(occurrence)
+        mol = Chem.MolFromSmiles(smiles) if smiles else None
         if mol is None:
-            _logger.warning(f"Could not parse SMILES: {row[col_smiles]}")
+            error = f"Could not parse SMILES: '{smiles}'"
+            _logger.warning(f"{error} (row {record} in {file})")
+            occurrence.mark(STATUS_UNREADABLE, error)
             continue
 
-        mol.SetProp("_Name", make_name_compatible(str(row[col_name])))
+        occurrence.normalized_name = make_name_compatible(occurrence.original_name)
+        occurrence.mol = mol
+        mol.SetProp("_Name", occurrence.normalized_name)
         if parent_col is not None:
-            parent_value = row[parent_col]
-            if pd.isna(parent_value) or str(parent_value).strip() == "":
+            parent_value = _cell(row[parent_col])
+            if parent_value.strip() == "":
                 _logger.warning(
-                    f"Row for {row[col_name]} in {file} is missing a value in parent "
+                    f"Row for {name} in {file} is missing a value in parent "
                     f"column '{parent_col}'; treating it as a standalone compound."
                 )
             else:
-                mol.SetProp(PARENT_KEY_PROP, make_name_compatible(str(parent_value)))
+                mol.SetProp(PARENT_KEY_PROP, make_name_compatible(parent_value))
         mols.append(mol)
 
     return mols
@@ -392,6 +518,7 @@ def read_input_csv(
 def get_molecules_from_directory(
     dir_path: Path,
     config: InputConfig,
+    occurrences: list[InputOccurrence] | None = None,
 ) -> list[Chem.Mol]:
     """Read molecules from all SDF and CSV files in a directory.
 
@@ -406,7 +533,7 @@ def get_molecules_from_directory(
 
     # Read all SDF files
     for sdf_file in dir_path.glob("*.sdf"):
-        mols.extend(read_input_sdf(sdf_file, parent_property=config.parent_property))
+        mols.extend(read_input_sdf(sdf_file, config.parent_property, occurrences))
 
     # Read all CSV files
     for csv_file in dir_path.glob("*.csv"):
@@ -417,6 +544,7 @@ def get_molecules_from_directory(
                 col_smiles=config.csv_col_smiles,
                 sep=config.csv_sep,
                 parent_col=config.parent_col,
+                occurrences=occurrences,
             )
         )
 
@@ -426,6 +554,8 @@ def get_molecules_from_directory(
 def read_all_molecules(
     input_paths: list[Path],
     config: InputConfig,
+    occurrences: list[InputOccurrence] | None = None,
+    per_occurrence: bool = False,
 ) -> list[Chem.Mol]:
     """Read all molecules from input files and directories.
 
@@ -436,17 +566,20 @@ def read_all_molecules(
     Returns:
         List of validated RDKit molecule objects
     """
+    if per_occurrence and occurrences is None:
+        raise ValueError("read_all_molecules(per_occurrence=True) requires an occurrences list")
     all_mols = []
+    first_record = len(occurrences) if occurrences is not None else 0
 
     for input_path in input_paths:
         input_path = Path(input_path)
 
         if input_path.is_dir():
             _logger.info(f"Reading molecules from directory: {input_path}")
-            mols = get_molecules_from_directory(input_path, config)
+            mols = get_molecules_from_directory(input_path, config, occurrences)
         elif input_path.suffix == ".sdf":
             _logger.info(f"Reading molecules from file: {input_path}")
-            mols = read_input_sdf(input_path, parent_property=config.parent_property)
+            mols = read_input_sdf(input_path, config.parent_property, occurrences)
         elif input_path.suffix == ".csv":
             _logger.info(f"Reading molecules from file: {input_path}")
             mols = read_input_csv(
@@ -455,17 +588,38 @@ def read_all_molecules(
                 col_smiles=config.csv_col_smiles,
                 sep=config.csv_sep,
                 parent_col=config.parent_col,
+                occurrences=occurrences,
             )
         else:
             _logger.warning(f"Input path could not be read: {input_path}")
+            if occurrences is not None:
+                occurrences.append(
+                    InputOccurrence(input_path, status=STATUS_UNREADABLE, error="Unsupported path")
+                )
             continue
 
         all_mols.extend(mols)
+
+    if per_occurrence:
+        records = [
+            o for o in (occurrences or [])[first_record:] if o.mol is not None and not o.status
+        ]
+        own_mols = [o.mol if o.record_mol is None else o.record_mol for o in records]
+        valid_ids = {id(mol) for mol in validate_and_filter_molecules(own_mols, config)}
+        for occurrence, mol in zip(records, own_mols):
+            if id(mol) not in valid_ids:
+                occurrence.mark(STATUS_REJECTED, mol.GetProp(REJECTION_REASON_PROP))
+        return [mol for mol in own_mols if id(mol) in valid_ids]
 
     filtered_mols = validate_and_filter_molecules(
         all_mols,
         config,
     )
+
+    kept = {id(mol) for mol in filtered_mols}
+    for occurrence in (occurrences or [])[first_record:]:
+        if occurrence.mol is not None and not occurrence.status and id(occurrence.mol) not in kept:
+            occurrence.mark(STATUS_REJECTED, occurrence.mol.GetProp(REJECTION_REASON_PROP))
 
     if config.detect_states and config.parent_col is None and config.parent_property is None:
         _logger.info("Auto-detecting tautomers and protonation states for grouping.")

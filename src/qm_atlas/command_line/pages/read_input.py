@@ -13,10 +13,18 @@ from qm_atlas.command_line.base_config import (
     setup_logging,
     validate_results_dir,
 )
-from qm_atlas.command_line.file_interface.compound_dir import create_cpd_dir
+from qm_atlas.command_line.file_interface.compound_dir import create_cpd_dir, validate_identifier
 from qm_atlas.command_line.file_interface.input_file import (
+    INPUT_KIND_STATE,
     PARENT_KEY_PROP,
+    STATUS_CONFLICT,
+    STATUS_FAILED,
+    STATUS_REGISTERED,
+    STATUS_REJECTED,
+    STATUS_REUSED,
     InputConfig,
+    InputOccurrence,
+    append_input_table,
     read_all_molecules,
 )
 
@@ -126,6 +134,7 @@ def load_config(argv: list[str] | None = None) -> ReadInputConfig:
 def create_compound_directories(
     mols: list[Chem.Mol],
     results_dir: Path,
+    occurrences: list[InputOccurrence] | None = None,
 ) -> dict[str, Path]:
     """Create compound directories for each molecule.
 
@@ -144,6 +153,10 @@ def create_compound_directories(
         Dictionary mapping compound directory names to their paths.
     """
     results_dir = Path(results_dir)
+    occurrences_by_mol: dict[int, list[InputOccurrence]] = {}
+    for occurrence in occurrences or []:
+        if occurrence.mol is not None:
+            occurrences_by_mol.setdefault(id(occurrence.mol), []).append(occurrence)
 
     # Group molecules by parent key; molecules without the property are
     # treated as standalone compounds keyed by their own _Name.
@@ -157,35 +170,52 @@ def create_compound_directories(
         groups.setdefault(parent_key, []).append(mol)
 
     compound_dirs: dict[str, Path] = {}
+    conflicts: list[str] = []
 
     for parent_key, group_mols in groups.items():
         cpd_dir_path = results_dir / parent_key
-        cpd_dir = create_cpd_dir(cpd_dir_path, create_new=True)
+        cpd_dir = None
 
-        # Detect duplicate state names within a group early to fail loudly
-        # rather than partially registering states.
-        seen_names: set[str] = set()
         for mol in group_mols:
             mol_name = mol.GetProp("_Name")
-            if mol_name in seen_names:
-                _logger.error(
-                    f"Duplicate state name '{mol_name}' within parent group "
-                    f"'{parent_key}'; skipping duplicate."
-                )
+            mol_occurrences = occurrences_by_mol.get(id(mol), [])
+            try:
+                validate_identifier(mol_name, "State name")
+            except ValueError as e:
+                error = f"Invalid state name in compound directory '{parent_key}': {e}"
+                _logger.error(error)
+                for occurrence in mol_occurrences:
+                    occurrence.mark(STATUS_REJECTED, error)
                 continue
-            seen_names.add(mol_name)
 
+            if cpd_dir is None:
+                cpd_dir = create_cpd_dir(cpd_dir_path, create_new=True)
+                compound_dirs[parent_key] = cpd_dir_path
+            reused = mol_name in cpd_dir.registry_handler.get_registered_names()
             try:
                 cpd_dir.add_input_structure(mol, overwrite=True)
             except (OSError, ValueError) as e:
-                _logger.error(
+                error = (
                     f"Failed to register state '{mol_name}' in compound directory "
                     f"'{parent_key}': {e}"
                 )
+                _logger.error(error)
+                status = STATUS_CONFLICT if isinstance(e, ValueError) else STATUS_FAILED
+                if isinstance(e, ValueError):
+                    conflicts.append(error)
+                for occurrence in mol_occurrences:
+                    occurrence.mark(status, error)
                 continue
+            for occurrence in mol_occurrences:
+                occurrence.compound_directory = parent_key
+                occurrence.state_name = mol_name
+                occurrence.mark(STATUS_REUSED if reused else STATUS_REGISTERED)
 
-        compound_dirs[parent_key] = cpd_dir_path
-
+    if conflicts:
+        raise ValueError(
+            "Conflicting chemistry under registered state name(s); existing states were "
+            "left unchanged. Rename the conflicting inputs:\n" + "\n".join(conflicts)
+        )
     return compound_dirs
 
 
@@ -209,16 +239,21 @@ def run(config: ReadInputConfig) -> dict[str, Path]:
     _logger.debug(f"Configuration:\n{config.model_dump_json(indent=2)}")
 
     # Read molecules from input files/directories
-    all_mols = read_all_molecules(config.input_file, config.input_config)
+    occurrences: list[InputOccurrence] = []
+    all_mols = read_all_molecules(config.input_file, config.input_config, occurrences)
     _logger.info(f"Read {len(all_mols)} molecules from {len(config.input_file)} input source(s)")
 
-    if len(all_mols) == 0:
-        _logger.warning("No valid molecules found after filtering")
-        return {}
-
-    # Create compound directories
-    _logger.info(f"Creating compound directories for {len(all_mols)} molecules")
-    compound_dirs = create_compound_directories(all_mols, config.results_directory)
+    compound_dirs: dict[str, Path] = {}
+    try:
+        if len(all_mols) == 0:
+            _logger.warning("No valid molecules found after filtering")
+        else:
+            _logger.info(f"Creating compound directories for {len(all_mols)} molecules")
+            compound_dirs = create_compound_directories(
+                all_mols, config.results_directory, occurrences
+            )
+    finally:
+        append_input_table(config.results_directory, INPUT_KIND_STATE, occurrences)
     return compound_dirs
 
 

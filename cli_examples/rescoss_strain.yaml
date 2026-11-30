@@ -74,20 +74,37 @@ steps:
       relative_energy_unit: "kcal/mol"
 
   #    Strain estimate: over the optimized reference conformers only, take the
-  #    minimum energy difference among those whose Optimization_RMSD is < 0.3.
-  #    The result is written per state as "relative_energy_min".
+  #    minimum energy difference among those whose Optimization_RMSD is < 0.45.
+  #    Each reference's "relative_energy_min" is stored under its own reference ID.
   - command: aggregate_conformer_properties
     aggregate_options:
+      group_by: reference
       selection:
         source: reference_results
         property_filters:
           - property_name: "Optimization_RMSD"
-            max_value: 0.30
+            max_value: 0.45
       properties:
         - property_name: relative_energy
           property_type: scalar
           operations:
             - operation: min
+
+  # It is possible that no reference conformers pass the Optimization_RMSD filter.
+  # In this case we take the maximum relative energy as a fallback.
+  # It is possible that no reference conformers pass the Optimization_RMSD filter.
+  # In this case we take the maximum relative energy as a fallback.
+  - command: aggregate_conformer_properties
+    aggregate_options:
+      group_by: reference
+      selection:
+        source: reference_results
+      properties:
+        - property_name: relative_energy
+          property_type: scalar
+          operations:
+            - operation: max
+              output_suffix: "_fallback"
 
   #    Overlay each state's result conformers onto the registered reference input
   - command: align
@@ -97,3 +114,7 @@ steps:
       alignment:
         backend: rdkit
       rmsd_property: alignment_rmsd
+
+  - command: summarize
+
+  - command: collect
