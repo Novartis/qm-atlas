@@ -170,17 +170,18 @@ def test_workflow_boltzmann_aggregate_collect(glycine_results):
     assert (collected / "glycine.sdf").is_file()
     assert (collected / "glycine_properties.csv").is_file()
     long_summary = pd.read_csv(
-        collected / compound_dir.CSV_SUMMARY_LONG_FILE, dtype=str, keep_default_na=False
+        collected / collect_output.COMBINED_SUMMARY_LONG_CSV, dtype=str, keep_default_na=False
     )
     assert list(long_summary.columns) == [
         collect_output.NAME_COLUMN,
         *compound_dir.PROPERTY_TABLE_COLUMNS,
     ]
     wide_summary = pd.read_csv(
-        collected / compound_dir.CSV_SUMMARY_WIDE_FILE, dtype=str, keep_default_na=False
+        collected / collect_output.COMBINED_SUMMARY_WIDE_CSV, dtype=str, keep_default_na=False
     )
     assert wide_summary[collect_output.NAME_COLUMN].tolist() == ["glycine"]
-    assert f"glycine.{HOMO}_mean" in wide_summary.columns
+    assert f"state_N_{HOMO}_mean" in wide_summary.columns
+    assert wide_summary["state_N.states"].tolist() == ["glycine"]
     assert not any("smiles" in column.lower() for column in wide_summary.columns)
 
 

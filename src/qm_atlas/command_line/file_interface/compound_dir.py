@@ -1,7 +1,7 @@
 import json
 import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,8 +29,8 @@ CSV_MOLECULE_FILE = "{mol_name}_properties.csv"
 CSV_PKA_FILE = "{mol_name}_pka.csv"
 CSV_SOLUBILITY_SCREENING_FILE = "{mol_name}_solubility_screening.csv"
 CSV_COCRYSTAL_SCREENING_FILE = "{mol_name}_cocrystal_screening.csv"
-CSV_SUMMARY_LONG_FILE = "summary.csv"
-CSV_SUMMARY_WIDE_FILE = "summary_wide.csv"
+CSV_SUMMARY_LONG_FILE = "{mol_name}_summary.csv"
+CSV_SUMMARY_WIDE_FILE = "{mol_name}_summary_wide.csv"
 REPRESENTATIVE_STATE_PROPERTY = "Representative_State_Name"
 REPRESENTATIVE_REFERENCE_PROPERTY = "Representative_Reference_ID"
 
@@ -43,6 +43,8 @@ PKA_PARENT_STATES_COLUMN = "Parent_States"
 PKA_CHILD_STATES_COLUMN = "Child_States"
 PKA_ATOM_INDEX_COLUMN = "Atom_Index"
 PKA_STATES_SEPARATOR = "|"  # Separator for list entries in CSV
+# Joins the canonically ordered members of a state group in State_Name, e.g. "mol | mol_ZH".
+STATE_GROUP_SEPARATOR = f" {PKA_STATES_SEPARATOR} "
 
 # Long-form state/reference property table. The first three columns form the row key;
 # an empty Reference_ID denotes a state-wide (not reference-specific) property.
@@ -57,7 +59,7 @@ PROPERTY_TABLE_COLUMNS = (
 )
 PROPERTY_KEY_COLUMNS = PROPERTY_TABLE_COLUMNS[:3]
 PROPERTY_NAN_TEXT = "NaN"
-# Reserved by summary column names ("<state>.<property>") and packed cells ("a | b").
+# Reserved by summary companion columns ("<column>.states") and state group labels ("a | b").
 IDENTIFIER_FORBIDDEN_CHARACTERS = (".", PKA_STATES_SEPARATOR)
 PROPERTY_NAME_FORBIDDEN_CHARACTERS = (".",)
 
@@ -704,6 +706,8 @@ class CpdDir:
         self.cocrystal_screening_csv = self.dir / CSV_COCRYSTAL_SCREENING_FILE.format(
             mol_name=self.cpd_name
         )
+        self.summary_csv = self.dir / CSV_SUMMARY_LONG_FILE.format(mol_name=self.cpd_name)
+        self.summary_wide_csv = self.dir / CSV_SUMMARY_WIDE_FILE.format(mol_name=self.cpd_name)
 
     def initialize(self):
         """Initialize the compound directory by creating necessary subdirectories and files."""
@@ -1315,19 +1319,21 @@ class CpdDir:
 
     def add_properties_to_molecule_csv(
         self,
-        state_name: str,
+        state_name: str | Sequence[str],
         property_dict: dict[str, Property],
         reference_id: str | None = None,
     ):
-        """Upsert state or reference properties into the long-form molecule CSV.
+        """Upsert state, state-group, or reference properties into the long-form molecule CSV.
 
         Rows are keyed by ``(State_Name, Reference_ID, Property_Name)``: a matching
         row has its value replaced, otherwise a row is appended. Unavailable values
         are stored as ``NaN``; non-scalar values are JSON-serialised.
 
         Args:
-            state_name (str):
-                The registered state the properties belong to.
+            state_name (str | Sequence[str]):
+                The registered state the properties belong to, or the registered member
+                states of a jointly calculated group. A group is stored under its
+                :func:`state_group_label`; a single-member group under the state name.
             property_dict (dict[str, Property]):
                 dictionary mapping names of properties to their values. The values are Property
                 objects which know how to set themselves on the mol.
@@ -1336,15 +1342,23 @@ class CpdDir:
                 for reference-specific values. ``None`` or ``""`` stores state-wide values.
 
         Raises:
-            ValueError: If the state or reference is not registered, or a property
-                name contains a reserved delimiter.
+            ValueError: If a state or the reference is not registered, a group is given
+                a reference, or a property name contains a reserved delimiter.
         """
         reference_id = reference_id or ""
-        validate_identifier(state_name, "State name")
-        if reference_id:
-            self.get_reference_input(state_name, reference_id)
+        if not isinstance(state_name, str):
+            if reference_id:
+                raise ValueError("State group properties cannot be reference-specific")
+            members = canonical_state_group(state_name)
+            for member in members:
+                self.registry_handler.get_entry(member)
+            state_name = state_group_label(members)
         else:
-            self.registry_handler.get_entry(state_name)
+            validate_identifier(state_name, "State name")
+            if reference_id:
+                self.get_reference_input(state_name, reference_id)
+            else:
+                self.registry_handler.get_entry(state_name)
 
         rows = [
             (
@@ -1684,13 +1698,54 @@ def validate_identifier(identifier: str, kind: str = "Identifier") -> str:
     if forbidden:
         raise ValueError(
             f"{kind} '{identifier}' contains reserved character(s) {forbidden}: '.' and '|' "
-            f"delimit summary columns and packed values. Rename it without these characters."
+            f"mark summary companion columns and separate state group members. Rename it "
+            f"without these characters."
         )
     return identifier
 
 
+def canonical_state_group(state_names: Iterable[str]) -> list[str]:
+    """Return the validated, de-duplicated members of a state group in canonical (sorted) order.
+
+    Raises:
+        ValueError: If the group is empty or a member contains ``.`` or ``|``.
+    """
+    members = sorted({validate_identifier(name, "State name") for name in state_names})
+    if not members:
+        raise ValueError("A state group needs at least one state")
+    return members
+
+
+def state_group_label(state_names: Iterable[str]) -> str:
+    """Return the ``State_Name`` of a state group, e.g. ``mol | mol_ZH``.
+
+    Members are ordered canonically, so input order does not change the label. A
+    single-member group is labelled with the state name itself.
+    """
+    return STATE_GROUP_SEPARATOR.join(canonical_state_group(state_names))
+
+
+def parse_state_group_label(label: str) -> list[str]:
+    """Return the members of a multi-state group label written by :func:`state_group_label`.
+
+    Raises:
+        ValueError: If *label* is not the canonical label of at least two distinct states.
+    """
+    members = label.split(STATE_GROUP_SEPARATOR)
+    try:
+        canonical = state_group_label(members)
+    except ValueError as exc:
+        raise ValueError(f"Malformed state group label '{label}': {exc}") from exc
+    if len(members) < 2 or canonical != label:
+        raise ValueError(
+            f"Malformed state group label '{label}': expected distinct states sorted and "
+            f"joined by '{STATE_GROUP_SEPARATOR}'"
+        )
+    return members
+
+
 def validate_property_name(property_name: str) -> str:
-    """Reject property names that collide with the ``<state>.<property>`` summary columns.
+    """Reject property names that collide with the ``<column>.<companion>`` summary columns.
 
     Returns:
         str: The unchanged property name.
@@ -1702,8 +1757,8 @@ def validate_property_name(property_name: str) -> str:
         raise ValueError(f"Property name must be a non-empty string, got {property_name!r}")
     if any(char in property_name for char in PROPERTY_NAME_FORBIDDEN_CHARACTERS):
         raise ValueError(
-            f"Property name '{property_name}' contains '.', which separates state and "
-            f"property names in summary columns. Choose a name without '.'."
+            f"Property name '{property_name}' contains '.', which marks companion columns "
+            f"in summaries. Choose a name without '.'."
         )
     return property_name
 

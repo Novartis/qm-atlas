@@ -256,6 +256,45 @@ def is_zwitterion(mol: Chem.Mol) -> bool:
     )
 
 
+def has_ionic_centers(mol: Chem.Mol) -> bool:
+    """Check if a net-neutral molecule has separate ionic centers, i.e. is a true zwitterion.
+
+    Charge separation local to a bond, as in nitro groups, N-oxides, or azides, has no
+    ionic center: each charge is compensated by an opposite charge on a directly bonded
+    atom. Unlike :func:`is_zwitterion`, such molecules (e.g. nitrobenzene) are not
+    zwitterions here, whereas glycine drawn as ``[NH3+]CC(=O)[O-]`` is.
+
+    Args:
+        mol (Chem.Mol): The molecule to check
+
+    Returns:
+        bool: True if the molecule is net neutral and some of its formal charges cannot be
+        paired with an opposite charge on a bonded atom, False otherwise
+    """
+    if Chem.GetFormalCharge(mol) != 0:
+        return False
+    # One entry per unit charge, so atoms with |charge| > 1 can pair with several neighbours.
+    positive = [atom.GetIdx() for atom in mol.GetAtoms() for _ in range(atom.GetFormalCharge())]
+    negative = [atom.GetIdx() for atom in mol.GetAtoms() for _ in range(-atom.GetFormalCharge())]
+    paired_with: list[int | None] = [None] * len(negative)
+
+    def pair(pos_slot: int, visited: set[int]) -> bool:
+        # Augmenting path search of a maximum bipartite matching between bonded charges.
+        for neg_slot, neg_atom in enumerate(negative):
+            if neg_slot in visited:
+                continue
+            if mol.GetBondBetweenAtoms(positive[pos_slot], neg_atom) is None:
+                continue
+            visited.add(neg_slot)
+            partner = paired_with[neg_slot]
+            if partner is None or pair(partner, visited):
+                paired_with[neg_slot] = pos_slot
+                return True
+        return False
+
+    return not all(pair(pos_slot, set()) for pos_slot in range(len(positive)))
+
+
 def intervals_overlap(interval1: tuple[float, float], interval2: tuple[float, float]) -> bool:
     """Checks whether two intervals overlap. Touching counts as overlapping as well.
         For example, the intervals [1, 2] and [2, 3] overlap.

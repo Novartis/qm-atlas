@@ -1,14 +1,35 @@
 """Write compound-local long and wide summaries of stored properties and pKas.
 
-``summary.csv`` lists the selected state/reference properties with the
-columns ``State_Name,Reference_ID,Property_Name,Property_Value``. ``summary_wide.csv``
-has one row with ``<state>.<property>`` columns, ``<state>.reference.<property>`` columns
-plus aligned ``.ids`` companions (several references packed as ``a | b`` in registry
-order), and finite pKas ranked per method (acidic ascending, basic descending). Both
-files are rebuilt from the source tables on every run; nothing is recalculated.
+``<compound>_summary.csv`` lists the selected state, state-group, and reference
+properties with the columns ``State_Name,Reference_ID,Property_Name,Property_Value``.
+``<compound>_summary_wide.csv`` has one row of scalar cells. Its column names contain
+neither compound nor state names, so wide summaries of a batch share their columns:
+
+* ``state_<role>_<property>`` for state-wide values. The role is the chemical charge
+  class of the state: ``N`` neutral without ionic centers (bond-local charge separation
+  as in nitro groups included), ``ZH`` zwitterion with separate cationic and anionic
+  centers, ``A``/``AA`` charge -1/-2, ``BH``/``BHH`` charge +1/+2. Further states of the same role are numbered
+  ``A2``, ``A3``, ... in sorted state-name order (records, not chemical equivalence);
+  ``state_<role>.states`` names the registered state.
+* ``state_<role>_reference_<k>_<property>`` for the k-th registered reference of the
+  state, with ``state_<role>_reference_<k>.ids`` naming the reference.
+* ``<property>`` for charge-group values of charge 0 (e.g. ``cosmotherm_properties``
+  with ``group_by: charge``) and ``charge_<+q|-q>_<property>`` for other charges, with
+  ``<column>.states`` naming the group members (``mol | mol_ZH``). A one-state group is
+  stored under the state name; list its properties in ``charge_groups.properties`` to
+  report them as group columns for every compound.
+* finite pKas ranked per method (acidic ascending, basic descending).
+
+Array and mapping values (e.g. tensor or atom-based aggregates) are split into one
+column per component, suffixed with the 0-based index or key of each nesting level.
+State-group rows with a malformed label or a ``Reference_ID`` fail the compound before
+any summary is written.
+
+Both files are rebuilt from the source tables on every run; nothing is recalculated.
 Filters combine with logical AND; pKa selection does not depend on the state filter.
 """
 
+import json
 import logging
 import math
 from pathlib import Path
@@ -17,7 +38,9 @@ from typing import Literal
 import pandas as pd
 from jsonargparse import ActionConfigFile, ArgumentParser  # type: ignore[attr-defined]
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from rdkit import Chem
 
+from qm_atlas import utils
 from qm_atlas.command_line.base_config import (
     CalculationInput,
     apply_software_config,
@@ -25,11 +48,15 @@ from qm_atlas.command_line.base_config import (
     setup_logging,
 )
 from qm_atlas.command_line.file_interface import compound_dir, task_files
+from qm_atlas.wrappers.moka.process import get_charge_suffix
 
 _logger = logging.getLogger(__name__)
 COMMAND = "qm-atlas summarize"
-PACKED_SEPARATOR = f" {compound_dir.PKA_STATES_SEPARATOR} "
 SummaryRecord = tuple[str, str, str, str]
+# Formal charge of a charge-group record, None for state and reference records.
+ScopedRecord = tuple[int | None, SummaryRecord]
+NEUTRAL_ROLE = "N"
+ZWITTERION_ROLE = "ZH"
 
 
 class _Options(BaseModel):
@@ -70,6 +97,22 @@ class ReferenceSelection(_Options):
     )
 
 
+class ChargeGroupSelection(_Options):
+    properties: list[str] = Field(
+        default_factory=list,
+        description="Properties calculated per charge group (cosmotherm_properties with "
+        "group_by: charge). They are reported in charge-group columns, also for one-state "
+        "groups stored under the state name, and never as state columns",
+    )
+
+    @field_validator("properties")
+    @classmethod
+    def validate_properties(cls, v: list[str]) -> list[str]:
+        for name in v:
+            compound_dir.validate_property_name(name)
+        return v
+
+
 class PkaSelection(_Options):
     include: bool = Field(default=True, description="Rank pKas into the wide summary")
     methods: list[str] | None = Field(
@@ -81,6 +124,7 @@ class SummaryOptions(_Options):
     states: StateSelection = Field(default_factory=StateSelection)
     properties: PropertySelection = Field(default_factory=PropertySelection)
     references: ReferenceSelection = Field(default_factory=ReferenceSelection)
+    charge_groups: ChargeGroupSelection = Field(default_factory=ChargeGroupSelection)
     pka: PkaSelection = Field(default_factory=PkaSelection)
 
 
@@ -104,7 +148,8 @@ class SummarizeInterfaceConfig(BaseModel):
 def load_config(argv: list[str] | None = None) -> SummarizeInterfaceConfig:
     """Load and validate configuration using jsonargparse + Pydantic."""
     parser = ArgumentParser(
-        description="Summarize Workflow — Write long and wide summaries per compound directory.",
+        description="Summarize Workflow — Write <compound>_summary.csv and "
+        "<compound>_summary_wide.csv in each compound directory.",
         env_prefix="qm_atlas_SUMMARIZE_",
     )
     parser.add_argument("--config", action=ActionConfigFile, help="Path to YAML config file")
@@ -115,12 +160,18 @@ def load_config(argv: list[str] | None = None) -> SummarizeInterfaceConfig:
 
 def build_summary_records(
     cpd_dir: compound_dir.CpdDir, options: SummaryOptions
-) -> list[SummaryRecord]:
+) -> list[ScopedRecord]:
     """Select the ``(state, reference_id, property, value)`` records of both summaries.
 
     Requested names are reported for every selected state and reference (``NaN`` if not
     stored). Otherwise the stored names of each state and of its selected references are
     used, reporting a reference lacking a sibling's value as ``NaN`` to keep alignment.
+    Charge-group records follow: the values stored under the label of all registered
+    states of a selected charge. Group labels of a former registry are skipped.
+
+    Raises:
+        ValueError: If a stored state group row is malformed: its label is not canonical
+            or it has a Reference_ID.
     """
     stored = {
         (state, ref, name): value
@@ -128,6 +179,20 @@ def build_summary_records(
             index=False, name=None
         )
     }
+    for state, reference_id, name in stored:
+        if compound_dir.PKA_STATES_SEPARATOR not in state:
+            continue
+        try:
+            compound_dir.parse_state_group_label(state)
+        except ValueError as exc:
+            raise ValueError(f"{cpd_dir.molecule_csv}: {exc}") from exc
+        if reference_id:
+            raise ValueError(
+                f"{cpd_dir.molecule_csv}: property '{name}' of state group '{state}' has "
+                f"Reference_ID '{reference_id}'; state group rows must not reference a "
+                f"conformer"
+            )
+
     registry = cpd_dir.registry_handler.get_registry()
     refs = options.references
     if refs.include and refs.ids is not None:
@@ -138,9 +203,12 @@ def build_summary_records(
                     f"Reference '{reference_id}' is not registered in {cpd_dir.cpd_name}; skipping it"
                 )
 
-    records: list[SummaryRecord] = []
+    charges = options.states.charges
+    requested = options.properties.names
+    group_names = set(options.charge_groups.properties)
+    records: list[ScopedRecord] = []
     for state, entry in registry.items():
-        if options.states.charges is not None and entry.charge not in options.states.charges:
+        if charges is not None and entry.charge not in charges:
             continue
         reference_ids = [
             ref.input_file.stem
@@ -148,13 +216,50 @@ def build_summary_records(
             if refs.include and (refs.ids is None or ref.input_file.stem in refs.ids)
         ]
         for group in ([""], reference_ids):
-            names = options.properties.names
+            names = requested
             if names is None:
                 names = [name for s, r, name in stored if s == state and r in group]
+            names = [name for name in dict.fromkeys(names) if name not in group_names]
             for reference_id in group:
-                for name in dict.fromkeys(names):
+                for name in names:
                     value = stored.get((state, reference_id, name), compound_dir.PROPERTY_NAN_TEXT)
-                    records.append((state, reference_id, name, value))
+                    records.append((None, (state, reference_id, name, value)))
+
+    states_by_charge: dict[int, list[str]] = {}
+    for state, entry in registry.items():
+        states_by_charge.setdefault(entry.charge, []).append(state)
+    labels = {
+        charge: compound_dir.state_group_label(states)
+        for charge, states in states_by_charge.items()
+    }
+    for label in dict.fromkeys(s for s, _, _ in stored):
+        if compound_dir.STATE_GROUP_SEPARATOR in label and label not in labels.values():
+            _logger.warning(
+                f"Skipping stored state group '{label}' of {cpd_dir.cpd_name}: it is not the "
+                f"group of all registered states of one charge"
+            )
+    for charge in sorted(labels):
+        if charges is not None and charge not in charges:
+            continue
+        label = labels[charge]
+        is_group = compound_dir.STATE_GROUP_SEPARATOR in label
+        stored_names = [
+            name
+            for s, r, name in stored
+            if s == label and r == "" and (is_group or name in group_names)
+        ]
+        names = stored_names
+        if requested is not None:
+            names = [name for name in requested if name in group_names or name in stored_names]
+        for name in dict.fromkeys(names):
+            if name not in group_names:
+                _logger.warning(
+                    f"Property '{name}' of state group '{label}' is not listed in "
+                    f"summary_options.charge_groups.properties; one-state groups of other "
+                    f"compounds then report it as a state column"
+                )
+            value = stored.get((label, "", name), compound_dir.PROPERTY_NAN_TEXT)
+            records.append((charge, (label, "", name, value)))
     return records
 
 
@@ -196,17 +301,93 @@ def _add_column(columns: dict[str, str], name: str, value: str) -> None:
     columns[name] = value
 
 
-def _wide_columns(records: list[SummaryRecord], pka_columns: dict[str, object]) -> dict[str, str]:
-    columns: dict[str, str] = {}
-    packed: dict[str, list[tuple[str, str]]] = {}
-    for state, reference_id, name, value in records:
-        if reference_id:
-            packed.setdefault(f"{state}.reference.{name}", []).append((reference_id, value))
+def _scalar_components(column: str, value: str) -> list[tuple[str, str]]:
+    """Split a JSON-serialised array or mapping into one scalar cell per component.
+
+    Components are named by appending their index (0-based) or key per nesting level,
+    e.g. ``state_N_vec_mean_0`` or ``state_N_matrix_mean_1_0``. Other values, including
+    text that is not a JSON array or mapping, are returned unchanged as one cell.
+    """
+    if not value.startswith(("[", "{")):
+        return [(column, value)]
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return [(column, value)]
+    components: list[tuple[str, str]] = []
+
+    def flatten(name: str, item: object) -> None:
+        if isinstance(item, list):
+            for index, element in enumerate(item):
+                flatten(f"{name}_{index}", element)
+        elif isinstance(item, dict):
+            for key, element in item.items():
+                flatten(f"{name}_{key}", element)
         else:
-            _add_column(columns, f"{state}.{name}", value)
-    for column, entries in packed.items():
-        _add_column(columns, column, PACKED_SEPARATOR.join(value for _, value in entries))
-        _add_column(columns, f"{column}.ids", PACKED_SEPARATOR.join(ref for ref, _ in entries))
+            components.append((name, compound_dir.serialize_property_value(item)))
+
+    flatten(column, parsed)
+    return components
+
+
+def _state_roles(registry: dict[str, compound_dir.RegistryEntry]) -> dict[str, str]:
+    """Map every registered state to its numbered chemical role (``N``, ``ZH``, ``A2``, ...)."""
+    states_by_role: dict[str, list[str]] = {}
+    for state, entry in registry.items():
+        mol = Chem.MolFromSmiles(entry.smiles)
+        if mol is None:
+            raise ValueError(f"Cannot parse the SMILES of state '{state}': {entry.smiles}")
+        if Chem.GetFormalCharge(mol) != 0:
+            role = get_charge_suffix(mol).lstrip("_")
+        elif utils.has_ionic_centers(mol):
+            role = ZWITTERION_ROLE
+        else:
+            # Includes bond-local charge separation such as nitro groups.
+            role = NEUTRAL_ROLE
+
+        states_by_role.setdefault(role, []).append(state)
+    roles: dict[str, str] = {}
+    for role, states in states_by_role.items():
+        for number, state in enumerate(sorted(states), start=1):
+            roles[state] = role if number == 1 else f"{role}{number}"
+    return roles
+
+
+def _charge_prefix(charge: int) -> str:
+    return "" if charge == 0 else f"charge_{charge:+d}_"
+
+
+def _wide_columns(
+    records: list[ScopedRecord],
+    registry: dict[str, compound_dir.RegistryEntry],
+    pka_columns: dict[str, object],
+) -> dict[str, str]:
+    roles = _state_roles(registry) if records else {}
+    reference_numbers = {
+        (state, ref.input_file.stem): number
+        for state, entry in registry.items()
+        for number, ref in enumerate(entry.references, start=1)
+    }
+    columns: dict[str, str] = {}
+    # Charge-group columns first, then state and reference columns.
+    ordered = sorted(records, key=lambda record: record[0] is None)
+    for charge, (state, reference_id, name, value) in ordered:
+        if charge is not None:
+            column = f"{_charge_prefix(charge)}{name}"
+            companion, provenance = f"{column}.states", state
+        elif reference_id:
+            scope = f"state_{roles[state]}_reference_{reference_numbers[state, reference_id]}"
+            column, companion, provenance = f"{scope}_{name}", f"{scope}.ids", reference_id
+        else:
+            scope = f"state_{roles[state]}"
+            column, companion, provenance = f"{scope}_{name}", f"{scope}.states", state
+        for component, component_value in _scalar_components(column, value):
+            _add_column(columns, component, component_value)
+
+        if companion not in columns:
+            _add_column(columns, companion, provenance)
+        elif columns[companion] != provenance:
+            raise ValueError(f"Summary column '{companion}' would be generated twice")
     for name, value in pka_columns.items():
         _add_column(columns, name, compound_dir.serialize_property_value(value))
     return columns
@@ -217,13 +398,19 @@ def run_job(cpd_dir: compound_dir.CpdDir, options: SummaryOptions) -> None:
     _logger.info(f"Summarizing {cpd_dir.cpd_name} with options {options.model_dump()}")
     records = build_summary_records(cpd_dir, options)
     wide = _wide_columns(
-        records, _pka_columns(cpd_dir, options.pka) if options.pka.include else {}
+        records,
+        cpd_dir.registry_handler.get_registry(),
+        _pka_columns(cpd_dir, options.pka) if options.pka.include else {},
     )
     compound_dir.write_property_table(
-        pd.DataFrame(records, columns=list(compound_dir.PROPERTY_TABLE_COLUMNS), dtype=str),
-        cpd_dir.dir / compound_dir.CSV_SUMMARY_LONG_FILE,
+        pd.DataFrame(
+            [record for _charge, record in records],
+            columns=list(compound_dir.PROPERTY_TABLE_COLUMNS),
+            dtype=str,
+        ),
+        cpd_dir.summary_csv,
     )
-    wide_file = cpd_dir.dir / compound_dir.CSV_SUMMARY_WIDE_FILE
+    wide_file = cpd_dir.summary_wide_csv
     if wide:
         pd.DataFrame([wide], dtype=str).to_csv(wide_file, index=False)
     else:

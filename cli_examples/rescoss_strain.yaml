@@ -92,8 +92,6 @@ steps:
 
   # It is possible that no reference conformers pass the Optimization_RMSD filter.
   # In this case we take the maximum relative energy as a fallback.
-  # It is possible that no reference conformers pass the Optimization_RMSD filter.
-  # In this case we take the maximum relative energy as a fallback.
   - command: aggregate_conformer_properties
     aggregate_options:
       group_by: reference

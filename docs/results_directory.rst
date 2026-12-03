@@ -43,8 +43,8 @@ An illustrative run with compound ``mol``, one state, and two references::
             mol_representative.sdf
             mol_ref_0_representative.sdf
             mol_ref_1_representative.sdf
-            summary.csv
-            summary_wide.csv
+            mol_summary.csv
+            mol_summary_wide.csv
         collected_results/
             ...
 
@@ -110,8 +110,12 @@ The state/reference property table has exactly four columns::
     mol,,cosmo_logp,2.1
     mol,mol_ref_0,strain,3.2
     mol,mol_ref_1,strain,NaN
+    mol | mol_ZH,,ensemble_cosmo_logp,1.4
 
-An empty ``Reference_ID`` denotes a state-wide property. The triple
+An empty ``Reference_ID`` denotes a state-wide property. A ``State_Name`` joining
+sorted registered state names with `` | `` denotes a property calculated jointly
+for these states, e.g. by ``cosmotherm_properties`` with ``group_by: charge``; a
+one-state group uses the state name itself. The triple
 ``(State_Name, Reference_ID, Property_Name)`` identifies a row: a later write
 updates that value, otherwise it appends a row. Unavailable property values are
 explicit ``NaN``; non-scalar properties retain their serialized representations.
@@ -154,18 +158,47 @@ never removed or overwritten.
 
 ``summarize`` creates both local summary formats, without rerunning calculations:
 
-* ``summary.csv`` uses the four-column property schema. It contains
-  selected state/reference properties, not pKa transitions.
-* ``summary_wide.csv`` contains one spreadsheet row. State-wide columns use
-  ``<state>.<property>``; reference columns use
-  ``<state>.reference.<property>`` and aligned ``.ids`` companions. Multiple
-  reference values are packed as ``3.2 | NaN``, with IDs such as
-  ``mol_ref_0 | mol_ref_1`` in the corresponding order.
-  Finite pKas appear in method-qualified acidic/basic ranked columns, with
-  companion transition columns. They are not averaged across states.
+* ``<compound>_summary.csv`` uses the four-column property schema. It contains
+  selected state, state-group, and reference properties, not pKa transitions.
+* ``<compound>_summary_wide.csv`` contains one spreadsheet row of scalar cells.
+  Column names contain neither compound nor state names, so the collected wide
+  summary of a batch shares its columns:
 
-An empty property selection produces a header-only long summary. A wide summary
-with no selected properties or pKas is removed rather than leaving stale data.
+  * ``state_<role>_<property>`` holds state-wide values. The role is the chemical
+    charge class: ``N`` neutral without ionic centers (bond-local charge
+    separation as in nitro groups or N-oxides included), ``ZH`` zwitterion with
+    separate cationic and anionic centers (net charge 0),
+    ``A``/``AA`` for charge -1/-2, ``BH``/``BHH`` for +1/+2. Further states of
+    one role are numbered ``A2``, ``A3``, ... in sorted state-name order; the
+    numbers distinguish records, not chemical equivalence. ``state_<role>.states``
+    names the registered state.
+  * ``state_<role>_reference_<k>_<property>`` holds the value of the state's
+    k-th registered reference, named by ``state_<role>_reference_<k>.ids``.
+  * ``<property>`` holds a charge-0 group value and ``charge_<+q|-q>_<property>``
+    (e.g. ``charge_-1_ensemble_cosmo_logp``) a group value of another charge;
+    ``<column>.states`` names the members, e.g. ``mol | mol_ZH``. Multi-state
+    groups are recognized from their label. A one-state group is stored under the
+    state name, so list grouped properties in ``charge_groups.properties`` to
+    report them in the same group column for every compound. Listed properties are
+    never reported as state columns. Group labels that no longer cover all
+    registered states of a charge are skipped with a warning.
+  * Array and mapping values, e.g. tensor or atom-based aggregates, are split
+    into one scalar column per component, suffixed with the 0-based index or key
+    of each nesting level: ``state_N_vec_mean_0``, ``state_N_matrix_mean_1_0``.
+    The long summary keeps the serialized value.
+  * Finite pKas appear in method-qualified acidic/basic ranked columns, with
+    companion transition columns. They are not averaged across states.
+
+  For example, with ``charge_groups.properties: [ensemble_cosmo_logp]``::
+
+    ensemble_cosmo_logp,ensemble_cosmo_logp.states,state_N_cosmo_logp,state_N.states,state_ZH_cosmo_logp,...
+    -2.5,glycine | glycine_ZH,-1.0,glycine,-3.0,...
+
+State-group rows must have an empty ``Reference_ID`` and a canonical label;
+``summarize`` rejects a compound with malformed group rows without replacing its
+existing summaries. An empty property selection produces a header-only long
+summary. A wide summary with no selected properties or pKas is removed rather than
+leaving stale data.
 
 Collected output
 ----------------
@@ -199,8 +232,11 @@ The default collection target is ``results_directory/collected_results``;
   remain in the working compound directories; they are not added to the export.
 * Per-compound source CSVs and the top-level input table are copied unchanged.
 * ``all_conformer_properties.csv`` concatenates conformer property tables.
-* The two summary files concatenate the summaries already saved by
-  ``summarize``. Missing local summaries are logged and skipped, not regenerated.
+* ``summary.csv`` and ``summary_wide.csv`` concatenate the
+  ``<compound>_summary.csv`` and ``<compound>_summary_wide.csv`` files already
+  saved by ``summarize``. Missing local summaries are logged and skipped, not
+  regenerated. Columns absent for a compound (e.g. a state role it lacks) stay
+  empty, while stored unavailable values remain ``NaN``.
   State/reference property exports are handled by ``summary.csv`` and
   ``summary_wide.csv``, not by an additional combined state-property table.
 * Combined tables prepend ``Name`` identifying the compound directory. No

@@ -1,7 +1,8 @@
 """Assemble existing result files and compound-local summaries into a flat directory.
 
-Collection does not select states, rank pKas, or create summaries. Combined
-tables prepend ``Name`` only, use a union of columns with empty absent fields,
+Collection does not select states, rank pKas, or create summaries. The
+compound-local ``<compound>_summary.csv`` and ``<compound>_summary_wide.csv`` are
+combined into ``summary.csv`` and ``summary_wide.csv``. Combined tables prepend ``Name`` only, use a union of columns with empty absent fields,
 and preserve explicit ``NaN`` values. Recollection replaces combined tables and
 removes outputs whose sources no longer exist.
 """
@@ -22,6 +23,8 @@ _logger = logging.getLogger(__name__)
 OUTPUT_DIR_NAME = "collected_results"
 NAME_COLUMN = "Name"
 COMBINED_CONFORMER_CSV = "all_conformer_properties.csv"
+COMBINED_SUMMARY_LONG_CSV = "summary.csv"
+COMBINED_SUMMARY_WIDE_CSV = "summary_wide.csv"
 
 
 def collect_files(
@@ -97,8 +100,8 @@ def _check_output_collisions(cpd_dirs: list[compound_dir.CpdDir]) -> None:
     """Reject cross-compound flat filenames before any output is written."""
     reserved = (
         COMBINED_CONFORMER_CSV,
-        compound_dir.CSV_SUMMARY_LONG_FILE,
-        compound_dir.CSV_SUMMARY_WIDE_FILE,
+        COMBINED_SUMMARY_LONG_CSV,
+        COMBINED_SUMMARY_WIDE_CSV,
         INPUT_TABLE_FILE,
     )
     owners: dict[str, str] = {name: "combined output" for name in reserved}
@@ -140,10 +143,11 @@ def _copy_input_table(results_directory: Path | None, target_dir: Path) -> None:
 
 def _write_combined_csvs(cpd_dirs: list[compound_dir.CpdDir], target_dir: Path) -> None:
     """Concatenate existing tables as text; remove combined outputs without sources."""
-    summary_files = (compound_dir.CSV_SUMMARY_LONG_FILE, compound_dir.CSV_SUMMARY_WIDE_FILE)
+    summary_files = (COMBINED_SUMMARY_LONG_CSV, COMBINED_SUMMARY_WIDE_CSV)
     outputs = [
         (COMBINED_CONFORMER_CSV, lambda cpd_dir: cpd_dir.conformer_csv),
-        *[(name, lambda cpd_dir, name=name: cpd_dir.dir / name) for name in summary_files],
+        (COMBINED_SUMMARY_LONG_CSV, lambda cpd_dir: cpd_dir.summary_csv),
+        (COMBINED_SUMMARY_WIDE_CSV, lambda cpd_dir: cpd_dir.summary_wide_csv),
     ]
     for output_name, get_source in outputs:
         frames: list[pd.DataFrame] = []
@@ -154,7 +158,7 @@ def _write_combined_csvs(cpd_dirs: list[compound_dir.CpdDir], target_dir: Path) 
                 df.insert(0, NAME_COLUMN, cpd_dir.cpd_name)
                 frames.append(df)
             elif output_name in summary_files:
-                _logger.warning(f"No local {output_name} in {cpd_dir.cpd_name}; run summarize")
+                _logger.warning(f"No local {source.name} in {cpd_dir.cpd_name}; run summarize")
         output_file = target_dir / output_name
         if frames:
             columns = list(dict.fromkeys(column for df in frames for column in df.columns))

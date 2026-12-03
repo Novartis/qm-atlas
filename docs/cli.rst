@@ -204,7 +204,8 @@ it — copy one as a starting point and adapt it to your needs.
        energies as the reference.
    * - ``cli_examples/rescoss_properties.yaml``
      - ReSCoSS conformer generation followed by COSMOtherm property
-       calculations (logP, ΔG_solv, descriptors, PSA).
+       calculations (logP of the charge-0 state ensemble, per-state ΔG_solv,
+       descriptors, PSA). See :ref:`cosmo-state-groups`.
    * - ``cli_examples/complex_properties.yaml``
      - Multi-property pipeline: ReSCoSS + COSMO properties, Turbomole Fukui and
        NMR shieldings, a Jaguar calculation run on only the lowest-energy
@@ -280,6 +281,52 @@ The ``complex_properties`` example in full:
 .. literalinclude:: ../cli_examples/property_calculation_workflow.yaml
    :language: yaml
    :caption: cli_examples/property_calculation_workflow.yaml
+
+.. _cosmo-state-groups:
+
+COSMOtherm state selection and charge-group ensembles
+-----------------------------------------------------
+
+``cosmotherm_properties`` calculates every registered state separately by
+default. ``cosmo_property_options`` can restrict the states by formal charge and
+pool states into one COSMOtherm solute ensemble per compound and charge:
+
+.. code-block:: yaml
+
+   - command: cosmotherm_properties
+     cosmo_property_options:
+       states:
+         charges: [0]         # omit for all registered states
+       group_by: charge       # default: state
+       calculation_tasks:
+         - backend: "cosmo_logp"
+           property_prefix: "ensemble_"
+
+* ``states.charges`` uses the formal charge from the registry; ``0`` includes
+  nonionic neutral states and zwitterions. Selection and grouping apply to every
+  COSMO backend.
+* ``group_by: charge`` passes the COSMO files of all selected states with the
+  same charge, including optimized reference results, to one COSMOtherm
+  calculation. It is scheduled as one work item per compound and charge, also
+  when submitted as a task array. Whole-molecule results are stored under the
+  group label, e.g. ``mol | mol_ZH`` (member names sorted, ``Reference_ID``
+  empty); a group with a single state is stored under that state's name.
+  Per-conformer results (descriptors, PSA) are written to each original conformer.
+* If the SDF or COSMO file of any result conformer registered for a group
+  (including optimized reference results) is missing, the group is still
+  scheduled but not calculated, and it is reported as failed rather than storing
+  a partial ensemble under the group label. With ``group_by: state``, conformers
+  without a COSMO file are skipped with a warning.
+* The completion report, logged after a local run or a waited submission, counts
+  a task only if it succeeded in that run. Values stored by earlier runs are kept
+  but do not count as success.
+* Use a distinct ``property_prefix`` for grouped tasks (``ensemble_cosmo_logp``
+  above), so grouped and per-state results of the same task remain separate,
+  and list the grouped property names in ``summarize``'s
+  ``summary_options.charge_groups.properties`` (see :doc:`results_directory`).
+
+The COSMO-RS property examples calculate logP in a separate grouped step for the
+charge-0 states, and the remaining properties per state.
 
 .. _screening-existing-results:
 

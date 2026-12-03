@@ -104,11 +104,12 @@ Run post-processing in this order: calculations and
   never overwritten.
   Unavailable aggregates are refreshed as ``NaN`` on the representative. If no
   geometry is selected, only that group's owned stale representative is removed.
-* ``summarize`` rebuilds ``summary.csv`` (selected properties in
-  the four-column form) and ``summary_wide.csv`` (one row: ``<state>.<property>``,
-  ``<state>.reference.<property>`` with aligned ``.ids`` such as
-  ``3.2 | NaN`` / ``mol_ref_0 | mol_ref_1``, and finite pKas ranked per method)
-  in each compound directory. By default all states, stored properties,
+* ``summarize`` rebuilds ``<compound>_summary.csv`` (selected properties in
+  the four-column form) and ``<compound>_summary_wide.csv`` (one row of scalar
+  cells: ``state_<role>_<property>`` with ``state_<role>.states``,
+  ``state_<role>_reference_<k>_<property>`` with ``.ids``, charge-group columns
+  such as ``ensemble_cosmo_logp`` with ``.states``, and finite pKas ranked per
+  method) in each compound directory; see :doc:`results_directory`. By default all states, stored properties,
   references, and pKa methods are included; supplied filters combine with AND.
   Requested properties without a value become ``NaN``; unregistered reference
   IDs are skipped with a warning; pKa selection ignores the state filter. If
@@ -123,9 +124,10 @@ Run post-processing in this order: calculations and
 
 The property and pKa pipeline examples end in ``summarize`` then ``collect``
 without summary filters, so all stored state/reference properties and all pKa
-methods are included. Conformer-only values require an explicitly configured
-aggregation to appear in the summaries; otherwise they remain in their conformer
-table and SDFs.
+methods are included. Their ``charge_groups.properties`` reports the grouped
+charge-0 logP in the ``ensemble_cosmo_logp`` column for every compound.
+Conformer-only values require an explicitly configured aggregation to appear in
+the summaries; otherwise they remain in their conformer table and SDFs.
 
 .. code-block:: yaml
 
@@ -134,9 +136,11 @@ table and SDFs.
        states:
          charges: [0]
        properties:
-         names: [cosmo_logp, relative_energy_min]
+         names: [cosmo_logp, ensemble_cosmo_logp, relative_energy_min]
        references:
          ids: [mol_ref_0]
+       charge_groups:
+         properties: [ensemble_cosmo_logp]
        pka:
          methods: [cosmo]
    - command: collect

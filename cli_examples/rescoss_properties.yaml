@@ -34,13 +34,26 @@ steps:
           use_cosmo: true
 
   - command: cosmotherm_properties
-    # this command calculates the COSMO-RS properties based on the .cosmo files generated in the previous step.
+    # logP of the charge-0 ensemble: the COSMO files of all neutral and zwitterionic
+    # states of a compound are pooled into one COSMOtherm solute ensemble. The result
+    # is stored as "ensemble_cosmo_logp" under the group label, e.g. "mol | mol_ZH"
+    # (only "mol" when a compound has a single charge-0 state).
+    submission_config:
+      submit: true
+    cosmo_property_options:
+      states:
+        charges: [0]
+      group_by: charge
+      calculation_tasks:
+        - backend: "cosmo_logp"
+          property_prefix: "ensemble_"
+
+  - command: cosmotherm_properties
+    # this command calculates the per-state COSMO-RS properties based on the .cosmo files generated in the previous step.
     submission_config:
       submit: true
     cosmo_property_options:
       calculation_tasks:
-        - backend: "cosmo_logp"
-          # calculates the logP of the compound based on the COSMO files of the conformers.
         - backend: "cosmo_delta_g"
           solvent_name: "water"
         - backend: "cosmo_delta_g"
@@ -55,5 +68,10 @@ steps:
   # Export all stored state/reference properties without filtering their names.
   # Per-conformer descriptors and PSA remain in the conformer table and SDFs.
   - command: summarize
+    summary_options:
+      # Report the grouped logP in the batch-wide "ensemble_cosmo_logp" column,
+      # also for compounds with a single charge-0 state.
+      charge_groups:
+        properties: [ensemble_cosmo_logp]
 
   - command: collect

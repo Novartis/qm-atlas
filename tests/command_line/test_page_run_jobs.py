@@ -310,15 +310,18 @@ def test_cosmotherm_run_job_continues_when_calc_fails(results_dir, monkeypatch):
 def test_cosmotherm_run_local_dispatches(results_dir, monkeypatch):
     config = _cosmo_config(results_dir)
     worker_paths = [(MagicMock(), Path("a.sdf"), Path("a.log"))]
-    monkeypatch.setattr(
-        cosmo_page, "extract_worker_paths", lambda inp, workflow_type: worker_paths
-    )
+    monkeypatch.setattr(cosmo_page, "get_worker_paths", lambda cfg: worker_paths)
     _neutralize_logging(monkeypatch, cosmo_page)
-    run_job = MagicMock()
+    run_job = MagicMock(return_value=[True])
     monkeypatch.setattr(cosmo_page, "run_job", run_job)
+    report_attempt = MagicMock()
+    monkeypatch.setattr(cosmo_page, "report_attempt", report_attempt)
 
     cosmo_page.run_local(config)
     run_job.assert_called_once()
+    report_attempt.assert_called_once_with(
+        worker_paths, config.cosmo_property_options, {str(Path("a.sdf").resolve()): [True]}
+    )
 
 
 # ===========================================================================

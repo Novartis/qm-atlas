@@ -22,6 +22,11 @@ from qm_atlas.command_line.pages import collect as collect_page
 from qm_atlas.command_line.pages import fast_conformers as fast_conformers_page
 from qm_atlas.tasks.common import ScalarProperty
 
+EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "cli_examples"
+COSMO_LOGP_EXAMPLES = [
+    path for path in sorted(EXAMPLES_DIR.glob("*.yaml")) if "cosmo_logp" in path.read_text()
+]
+
 
 @pytest.fixture
 def restore_logging():
@@ -194,10 +199,10 @@ def test_run_pipeline_summarize_step_uses_results_directory(tmp_path, restore_lo
     pipeline.run_pipeline(
         pipeline.PipelineConfig(results_directory=tmp_path, steps=[{"command": "summarize"}])
     )
-    long_lines = (cpd.dir / compound_dir.CSV_SUMMARY_LONG_FILE).read_text().splitlines()
+    long_lines = cpd.summary_csv.read_text().splitlines()
     assert long_lines[1:] == ["mol,,logp,1.5"]
-    wide = pd.read_csv(cpd.dir / compound_dir.CSV_SUMMARY_WIDE_FILE)
-    assert wide["mol.logp"].tolist() == [1.5]
+    wide = pd.read_csv(cpd.summary_wide_csv)
+    assert wide["state_N_logp"].tolist() == [1.5]
 
 
 @pytest.mark.parametrize(
@@ -207,7 +212,7 @@ def test_run_pipeline_summarize_step_uses_results_directory(tmp_path, restore_lo
 def test_property_examples_summarize_all_results_before_collection(
     example, tmp_path, restore_logging
 ):
-    path = Path(__file__).resolve().parents[2] / "cli_examples" / example
+    path = EXAMPLES_DIR / example
     steps = yaml.safe_load(path.read_text())["steps"]
     assert [step["command"] for step in steps[-2:]] == ["summarize", "collect"]
     cpd = compound_dir.create_cpd_dir(tmp_path / "mol", create_new=True)
@@ -215,14 +220,52 @@ def test_property_examples_summarize_all_results_before_collection(
     cpd.add_properties_to_molecule_csv(
         "mol", {"logp": ScalarProperty(1.5), "another_result": ScalarProperty(3.0)}
     )
+    cpd.add_properties_to_molecule_csv(["mol"], {"ensemble_cosmo_logp": ScalarProperty(0.7)})
     cpd.add_pka_info(compound_dir.PkaInfo("ACID", 4.2, "cosmo", ["mol"], ["mol_A"]))
     pipeline.run_pipeline(pipeline.PipelineConfig(results_directory=tmp_path, steps=steps[-2:]))
     collected = tmp_path / "collected_results"
     long = pd.read_csv(collected / "summary.csv")
-    assert set(long["Property_Name"]) == {"logp", "another_result"}
+    assert set(long["Property_Name"]) == {"logp", "another_result", "ensemble_cosmo_logp"}
     wide = pd.read_csv(collected / "summary_wide.csv")
     assert wide["cosmo acidic pKa 1"].tolist() == [4.2]
+    # A one-state charge-0 group still fills the batch-wide ensemble column.
+    assert wide["ensemble_cosmo_logp"].tolist() == [0.7]
+    assert wide["ensemble_cosmo_logp.states"].tolist() == ["mol"]
     assert not (collected / "all_properties.csv").exists()
+
+
+@pytest.mark.parametrize("example", COSMO_LOGP_EXAMPLES, ids=lambda path: path.name)
+def test_cosmo_logp_examples_use_grouped_charge_zero_step(example, tmp_path):
+    steps = yaml.safe_load(example.read_text())["steps"]
+    cosmo_steps = [step for step in steps if step["command"] == "cosmotherm_properties"]
+    input_file = tmp_path / "in.csv"
+    input_file.write_text("name,smiles\nmol,CCO\n")
+    config = pipeline.load_config(
+        ["--config", str(example), "--input_file+", str(input_file)]
+        + ["--results_directory", str(tmp_path / "results")]
+    )
+    loaded = [step for step in config.steps if step.command == "cosmotherm_properties"]
+    assert len(loaded) == len(cosmo_steps) == 2
+    logp_steps = [
+        step
+        for step in loaded
+        if any(
+            task.backend == "cosmo_logp" for task in step.cosmo_property_options.calculation_tasks
+        )
+    ]
+    (logp_step,) = logp_steps
+    options = logp_step.cosmo_property_options
+    assert options.states.charges == [0]
+    assert options.group_by == "charge"
+    assert [list(task.get_property_names().values()) for task in options.calculation_tasks] == [
+        ["ensemble_cosmo_logp"]
+    ]
+    assert logp_step.submission_config.submit
+    (other_step,) = [step for step in loaded if step is not logp_step]
+    assert other_step.cosmo_property_options.group_by == "state"
+    assert other_step.cosmo_property_options.states.charges is None
+    (summarize_step,) = [step for step in config.steps if step.command == "summarize"]
+    assert summarize_step.summary_options.charge_groups.properties == ["ensemble_cosmo_logp"]
 
 
 def test_main_routes_to_run_pipeline_when_not_submitting(tmp_path, monkeypatch):

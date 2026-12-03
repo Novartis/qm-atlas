@@ -708,3 +708,27 @@ def test_molecule_csv_long_schema_upserts_by_full_key(tmp_path):
         cpd_dir.add_properties_to_molecule_csv("NA", {"a.b": scalar(1.0)})
     with pytest.raises(ValueError, match="not registered"):
         cpd_dir.add_properties_to_molecule_csv("NA", {"e": scalar(1.0)}, reference_id="NA_ref_9")
+
+
+def test_molecule_csv_state_group_rows_use_canonical_label(tmp_path):
+    cpd_dir = compound_dir.create_cpd_dir(tmp_path / "cpd", create_new=True)
+    for name in ("mol_ZH", "mol"):
+        cpd_dir.registry_handler.register_state(name, "CCO", 0, cpd_dir.input_dir / f"{name}.sdf")
+    scalar = calculated_properties.ScalarProperty
+    cpd_dir.add_properties_to_molecule_csv("mol", {"logp": scalar(1.0)})
+    cpd_dir.add_properties_to_molecule_csv(["mol_ZH", "mol"], {"logp": scalar(2.0)})
+    # Reordered members address the same row; the state row stays untouched.
+    cpd_dir.add_properties_to_molecule_csv(("mol", "mol_ZH"), {"logp": scalar(3.0)})
+    cpd_dir.add_properties_to_molecule_csv(["mol"], {"ens_logp": scalar(4.0)})
+    assert cpd_dir.molecule_csv.read_text().splitlines() == [
+        "State_Name,Reference_ID,Property_Name,Property_Value",
+        "mol,,logp,1.0",
+        "mol | mol_ZH,,logp,3.0",
+        "mol,,ens_logp,4.0",
+    ]
+    with pytest.raises(ValueError, match="not registered"):
+        cpd_dir.add_properties_to_molecule_csv(["mol", "mol_A"], {"logp": scalar(1.0)})
+    with pytest.raises(ValueError, match="reserved character"):
+        cpd_dir.add_properties_to_molecule_csv(["mol", "a | b"], {"logp": scalar(1.0)})
+    with pytest.raises(ValueError, match="reference-specific"):
+        cpd_dir.add_properties_to_molecule_csv(["mol"], {"logp": scalar(1.0)}, "mol_ref_0")

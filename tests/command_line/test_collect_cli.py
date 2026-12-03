@@ -101,16 +101,20 @@ def _read_text(csv_file):
 
 def test_collect_concatenates_saved_summaries_and_removes_stale_outputs(results_dir):
     long_csv, wide_csv = "summary.csv", "summary_wide.csv"
-    glycine = results_dir / "glycine"
+    glycine = compound_dir.create_cpd_dir(results_dir / "glycine")
     long_header = ",".join(compound_dir.PROPERTY_TABLE_COLUMNS)
-    (glycine / long_csv).write_text(
+    glycine.summary_csv.write_text(
         f"{long_header}\nglycine,,cosmo_logp,-1.1\nglycine,glycine_ref_0,strain,NaN\n"
     )
-    (glycine / wide_csv).write_text("glycine.cosmo_logp,glycine.reference.strain\n-1.1,NaN\n")
+    glycine.summary_wide_csv.write_text(
+        "state_N_cosmo_logp,state_N_reference_1_strain\n-1.1,NaN\n"
+    )
+    # Only <compound>_summary*.csv are collected; unprefixed local files are ignored.
+    (glycine.dir / long_csv).write_text(f"{long_header}\nglycine,,stale,1.0\n")
     empty = compound_dir.create_cpd_dir(results_dir / "empty", create_new=True)
     empty.registry_handler.register_state("empty", "C", 0, empty.input_dir / "empty.sdf")
     empty.add_properties_to_molecule_csv("empty", {"x": ScalarProperty(float("nan"))})
-    (empty.dir / wide_csv).write_text("empty.x\nNaN\n")
+    empty.summary_wide_csv.write_text("state_N_x\nNaN\n")
     (results_dir / INPUT_TABLE_FILE).write_text("Input_Kind,Reference_ID\nreference,007\n")
     config = CollectInterfaceConfig(input=CalculationInput(results_directory=results_dir))
     main(config=config)
@@ -124,24 +128,28 @@ def test_collect_concatenates_saved_summaries_and_removes_stale_outputs(results_
     assert long_df["Reference_ID"].tolist() == ["", "glycine_ref_0"]
     assert long_df["Property_Value"].tolist() == ["-1.1", "NaN"]
     wide_df = _read_text(collected / wide_csv).set_index("Name")
-    assert set(wide_df.columns) == {"glycine.cosmo_logp", "glycine.reference.strain", "empty.x"}
-    assert wide_df.loc["glycine", "glycine.reference.strain"] == "NaN"
-    assert wide_df.loc["glycine", "empty.x"] == ""
-    assert wide_df.loc["empty", "empty.x"] == "NaN"
-    assert wide_df.loc["empty", "glycine.cosmo_logp"] == ""
+    assert set(wide_df.columns) == {
+        "state_N_cosmo_logp",
+        "state_N_reference_1_strain",
+        "state_N_x",
+    }
+    assert wide_df.loc["glycine", "state_N_reference_1_strain"] == "NaN"
+    assert wide_df.loc["glycine", "state_N_x"] == ""
+    assert wide_df.loc["empty", "state_N_x"] == "NaN"
+    assert wide_df.loc["empty", "state_N_cosmo_logp"] == ""
     assert not (collected / "all_properties.csv").exists()
     assert (collected / "empty_properties.csv").is_file()
     assert _read_text(collected / INPUT_TABLE_FILE)["Reference_ID"].tolist() == ["007"]
-    for summary in (long_csv, wide_csv):
-        (glycine / summary).unlink()
-        (empty.dir / summary).unlink(missing_ok=True)
+    for cpd in (glycine, empty):
+        for summary in (cpd.summary_csv, cpd.summary_wide_csv):
+            summary.unlink(missing_ok=True)
     (results_dir / INPUT_TABLE_FILE).unlink()
     main(config=config)
     assert not (collected / long_csv).exists()
     assert not (collected / wide_csv).exists()
     assert not (collected / INPUT_TABLE_FILE).exists()
     assert (collected / "glycine_properties.csv").is_file()
-    shutil.rmtree(glycine)
+    shutil.rmtree(glycine.dir)
     shutil.rmtree(empty.dir)
     main(config=config)
     assert not (collected / collect_output.COMBINED_CONFORMER_CSV).exists()

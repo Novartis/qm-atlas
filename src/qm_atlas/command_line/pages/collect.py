@@ -22,8 +22,8 @@ Output layout::
 Each state SDF contains its generated and optimized-reference result conformers.
 Its ZIP contains available associated COSMO files. Per-compound CSVs and the
 root input_table.csv are copied unchanged. The all_conformer_properties.csv table
-concatenates conformer properties; the summary tables concatenate existing compound-local
-summaries. Combined tables prepend Name, add no SMILES, and use empty cells for
+concatenates conformer properties; summary.csv and summary_wide.csv concatenate the
+existing compound-local <compound>_summary.csv and <compound>_summary_wide.csv. Combined tables prepend Name, add no SMILES, and use empty cells for
 absent columns while preserving explicit NaN values.
 
 Run summarize before collect to create the local summaries. Collection does not
