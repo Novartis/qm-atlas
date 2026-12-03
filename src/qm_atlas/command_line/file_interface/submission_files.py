@@ -6,14 +6,11 @@ specific work items (e.g., molecules, calculations) that should be processed by 
 """
 
 import json
-import logging
 import math
 from pathlib import Path
 from typing import Any
 
 from qm_atlas.command_line.file_interface import compound_dir
-
-_logger = logging.getLogger(__name__)
 
 SCRATCH_DIR_NAME = "qm_atlas_submissions"
 
@@ -86,46 +83,7 @@ def get_task_work_items(control_file: Path, task_id: int) -> list[Any]:
     return task_data[task_id]
 
 
-def get_task_control_file(results_dir: Path, task_uid: str) -> Path:
-    """Return the task control file of the submission *task_uid*."""
-    return get_submission_scratch_dir(results_dir) / f"task_control_{task_uid}.json"
-
-
-def get_task_status_file(control_file: Path, task_id: int) -> Path:
-    """Return the file recording the work-item outcomes of one task of a task array."""
-    return control_file.with_name(f"{control_file.stem}_status_{task_id}.json")
-
-
-def write_task_status(status_file: Path, status: dict[str, list[bool]]) -> None:
-    """Atomically replace *status_file* with the work-item outcomes of a task.
-
-    Args:
-        status_file: The file returned by :func:`get_task_status_file`.
-        status: Outcomes per work item, keyed by the resolved worker-path file.
-    """
-    partial_file = status_file.with_name(f"{status_file.name}.partial")
-    with open(partial_file, "w", encoding="utf-8") as status_json:
-        json.dump(status, status_json)
-    partial_file.replace(status_file)
-
-
-def read_task_status(control_file: Path) -> dict[str, list[bool]]:
-    """Merge the work-item outcomes written by all tasks of the submission of *control_file*.
-
-    Work items of tasks that wrote no (readable) status file are absent.
-    """
-    status: dict[str, list[bool]] = {}
-    for status_file in sorted(control_file.parent.glob(f"{control_file.stem}_status_*.json")):
-        try:
-            with open(status_file, "r", encoding="utf-8") as status_json:
-                status.update(json.load(status_json))
-        except (OSError, json.JSONDecodeError) as exc:
-            _logger.warning(f"Could not read task status file {status_file}: {exc}")
-    return status
-
-
 def get_submission_scratch_dir(results_dir: Path) -> Path:
-
     """Get the scratch directory for submission task control files.
 
     Args:

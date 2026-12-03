@@ -115,7 +115,9 @@ The state/reference property table has exactly four columns::
 An empty ``Reference_ID`` denotes a state-wide property. A ``State_Name`` joining
 sorted registered state names with `` | `` denotes a property calculated jointly
 for these states, e.g. by ``cosmotherm_properties`` with ``group_by: charge``; a
-one-state group uses the state name itself. The triple
+one-state group uses the state name itself. For COSMO calculations, the label
+identifies the selected group: states without available COSMO files are omitted
+from the calculation with warnings, but remain in the label. The triple
 ``(State_Name, Reference_ID, Property_Name)`` identifies a row: a later write
 updates that value, otherwise it appends a row. Unavailable property values are
 explicit ``NaN``; non-scalar properties retain their serialized representations.

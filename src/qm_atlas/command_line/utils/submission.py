@@ -184,7 +184,6 @@ def submit(
     worker_paths: list[WorkerPath],
     config: BaseInterfaceConfig,
     command: str,
-    task_uid: str | None = None,
 ) -> str | None:
     """Submit *worker_paths* as a task array running *command*.
 
@@ -192,8 +191,6 @@ def submit(
         worker_paths: The work items, split into tasks of ``jobs_per_task`` items.
         config: The command configuration, rewritten to read the task control file.
         command: The CLI command each task runs.
-        task_uid: Unique name of the submission files; generated when omitted. Pass it to
-            locate the task control file via :func:`submission_files.get_task_control_file`.
 
     Returns:
         str | None: The job ID.
@@ -205,13 +202,9 @@ def submit(
         )
 
     # Generate task control file
-    if task_uid is None:
-        task_uid = generate_name()
+    task_uid = generate_name()
     task_scratch_dir = submission_files.get_submission_scratch_dir(config.input.results_directory)
-    task_control_file = submission_files.get_task_control_file(
-        config.input.results_directory, task_uid
-    )
-
+    task_control_file = task_scratch_dir / f"task_control_{task_uid}.json"
     num_tasks = submission_files.write_task_control(
         worker_paths, task_control_file, config.submission_config.jobs_per_task
     )

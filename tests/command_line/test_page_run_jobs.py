@@ -253,9 +253,9 @@ def _cpd_dir_with_cosmo(sdf_name="glycine_c0.sdf"):
     cpd_dir = MagicMock()
     cpd_dir.find_state_by_file.return_value = "glycine"
     result_sdf = Path(sdf_name)
-    cpd_dir.get_result_files.return_value = [result_sdf]
+    cpd_dir.registry_handler.get_result_files.return_value = [result_sdf]
     cosmo_file = MagicMock()
-    cosmo_file.exists.return_value = True
+    cosmo_file.is_file.return_value = True
     cpd_dir.get_associated_cosmo_file.return_value = cosmo_file
     return cpd_dir, result_sdf, cosmo_file
 
@@ -312,16 +312,11 @@ def test_cosmotherm_run_local_dispatches(results_dir, monkeypatch):
     worker_paths = [(MagicMock(), Path("a.sdf"), Path("a.log"))]
     monkeypatch.setattr(cosmo_page, "get_worker_paths", lambda cfg: worker_paths)
     _neutralize_logging(monkeypatch, cosmo_page)
-    run_job = MagicMock(return_value=[True])
+    run_job = MagicMock()
     monkeypatch.setattr(cosmo_page, "run_job", run_job)
-    report_attempt = MagicMock()
-    monkeypatch.setattr(cosmo_page, "report_attempt", report_attempt)
 
     cosmo_page.run_local(config)
     run_job.assert_called_once()
-    report_attempt.assert_called_once_with(
-        worker_paths, config.cosmo_property_options, {str(Path("a.sdf").resolve()): [True]}
-    )
 
 
 # ===========================================================================

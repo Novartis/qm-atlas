@@ -114,12 +114,10 @@ def check_cosmotherm_calculation(
     worker_paths: list[WorkerPath],
     cosmotherm_properties: list[CalculationConfig],
     scope_labels: list[str],
-    attempt_succeeded: list[list[bool] | None],
-) -> bool:
+) -> None:
     """Logs information about the success rate of the COSMOtherm property calculation
 
-    A task only counts as succeeded if the current attempt reported success for it and its
-    results are stored; results of earlier attempts alone do not count.
+    Checks stored results, which may have been produced by an earlier run.
 
     Args:
         worker_paths (list[WorkerPath]):
@@ -129,12 +127,6 @@ def check_cosmotherm_calculation(
         scope_labels (list[str]):
             ``State_Name`` storing the whole-molecule results of each worker path (e.g. a
             state group label).
-        attempt_succeeded (list[list[bool] | None]):
-            per worker path, whether the current attempt succeeded for each requested task,
-            or None if the attempt recorded no outcome (e.g. the task was killed).
-
-    Returns:
-        bool: True if all tasks of all worker paths succeeded.
     """
     log_lines = list()
     num_total = len(worker_paths) * len(cosmotherm_properties)
@@ -142,21 +134,14 @@ def check_cosmotherm_calculation(
 
     for idx, (cpd_dir, sdf_file, log_file) in enumerate(worker_paths):
         cpd_name = scope_labels[idx]
-        task_succeeded = attempt_succeeded[idx]
-        if task_succeeded is None or len(task_succeeded) != len(cosmotherm_properties):
-            log_lines.append(
-                f": {cpd_name}: no outcome recorded for the current attempt: Check log file {log_file}"
-            )
-            continue
-        for prop_config, succeeded in zip(cosmotherm_properties, task_succeeded):
+        for prop_config in cosmotherm_properties:
 
-            if not succeeded:
-                log_lines.append(
-                    f": {cpd_name}: {prop_config.backend} failed in the current attempt: Check log file {log_file}"
-                )
-
-            elif isinstance(prop_config, (CosmoDescriptorsConfig, CosmoPsaConfig)):
-                # Failed attempts may lack the worker-path file, so read it only here.
+            if isinstance(prop_config, (CosmoDescriptorsConfig, CosmoPsaConfig)):
+                if not sdf_file.is_file():
+                    log_lines.append(
+                        f": {cpd_name}: missing result file {sdf_file}: Check log file {log_file}"
+                    )
+                    continue
                 mol = cpd_dir.extract_mol(sdf_file)
                 expected_properties = prop_config.get_property_names()
                 for prop in expected_properties.values():
@@ -193,7 +178,6 @@ def check_cosmotherm_calculation(
         f"Cosmotherm property calculation succeeded for {num_succeeded}/{num_total} tasks"
     )
     if log_lines:
-        _logger.error("Errors were encountered for the following tasks:")
+        _logger.info("Errors were encountered for the following tasks:")
         for line in log_lines:
-            _logger.error(line)
-    return num_succeeded == num_total
+            _logger.info(line)

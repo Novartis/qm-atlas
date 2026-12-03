@@ -1,7 +1,7 @@
 """Tests for the cosmotherm_properties CLI page (config round-trip and offline runs)."""
 
-import json
 import logging
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -10,7 +10,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 
 from qm_atlas.command_line.base_config import CalculationInput
-from qm_atlas.command_line.file_interface import compound_dir, submission_files
+from qm_atlas.command_line.file_interface import submission_files
 from qm_atlas.command_line.file_interface.compound_dir import create_cpd_dir
 from qm_atlas.command_line.pages import cosmotherm_properties
 from qm_atlas.command_line.pages.cosmotherm_properties import (
@@ -195,10 +195,15 @@ def test_default_runs_each_state_separately(tmp_path, monkeypatch):
     ]
 
 
-def test_group_with_missing_state_inputs_is_not_calculated(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "missing_state, pooled",
+    [("gly", ["gly_ZH_c0"]), ("gly_ZH", ["gly_c0", "gly_c1"])],
+)
+def test_group_skips_states_without_cosmo_files(tmp_path, monkeypatch, missing_state, pooled):
     results = tmp_path / "results"
     cpd = _make_glycine(results)
-    (cpd.results_dir / "gly_ZH_c0.cosmo").unlink()
+    for sdf_file in cpd.registry_handler.get_result_files(missing_state):
+        sdf_file.with_suffix(".cosmo").unlink()
     calls = []
     monkeypatch.setattr(
         cosmotherm_properties.cosmo_properties,
@@ -206,14 +211,18 @@ def test_group_with_missing_state_inputs_is_not_calculated(tmp_path, monkeypatch
         _fake_calculation(calls),
     )
     config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
+    (worker_path,) = cosmotherm_properties.get_worker_paths(config)
+    assert worker_path[1].stem == pooled[0]
     cosmotherm_properties.run_local(config)
-    assert calls == []
-    log_text = (cpd.log_dir / "gly_c0.log").read_text()
-    assert "Could not find registered file(s)" in log_text
-    assert cpd.read_molecule_properties().empty
+    assert calls == [("cosmo_logp", pooled)]
+    log_text = worker_path[2].read_text()
+    assert f"No COSMO files available for state {missing_state!r}; skipping." in log_text
+    assert cpd.read_molecule_properties().values.tolist() == [
+        ["gly | gly_ZH", "", "ensemble_cosmo_logp", str(float(len(pooled)))]
+    ]
 
 
-def test_group_with_partial_conformer_set_is_not_calculated(tmp_path, monkeypatch):
+def test_group_skips_missing_cosmo_and_preserves_conformer_mapping(tmp_path, monkeypatch):
     results = tmp_path / "results"
     cpd = _make_glycine(results)
     (cpd.results_dir / "gly_c1.cosmo").unlink()
@@ -223,20 +232,26 @@ def test_group_with_partial_conformer_set_is_not_calculated(tmp_path, monkeypatc
         "run_cosmo_calculation",
         _fake_calculation(calls),
     )
-    config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
-    cosmotherm_properties.run_local(config)
-    assert calls == []
-    assert "gly_c1.cosmo of state gly; skipping the COSMO calculations of gly | gly_ZH" in (
-        (cpd.log_dir / "gly_c0.log").read_text()
+    config = _config(
+        results, [LOGP_TASK, DESCRIPTOR_TASK], states={"charges": [0]}, group_by="charge"
     )
-    assert cpd.read_molecule_properties().empty
+    cosmotherm_properties.run_local(config)
+    pooled = ["gly_c0", "gly_ZH_c0"]
+    assert calls == [("cosmo_logp", pooled), ("cosmo_descriptors", pooled)]
+    assert "Could not find COSMO file for" in (cpd.log_dir / "gly_c0.log").read_text()
+    assert cpd.read_molecule_properties().values.tolist() == [
+        ["gly | gly_ZH", "", "ensemble_cosmo_logp", "2.0"]
+    ]
+    conformer_df = pd.read_csv(cpd.conformer_csv).set_index("Conformation")
+    assert conformer_df.loc[pooled, DESCRIPTOR].tolist() == [0.0, 1.0]
+    assert not cpd.extract_mol(cpd.results_dir / "gly_c1.sdf").HasProp(DESCRIPTOR)
 
     # Per-state calculations still skip single conformers without a COSMO file.
     cosmotherm_properties.run_local(_config(results, [{"backend": "cosmo_logp"}]))
     assert ("cosmo_logp", ["gly_c0"]) in calls
 
 
-def _run_task_array(config, worker_paths, control_file, task_ids):
+def _run_task_array(config, control_file, task_ids):
     for task_id in task_ids:
         task_input = CalculationInput(
             results_directory=config.input.results_directory,
@@ -246,7 +261,7 @@ def _run_task_array(config, worker_paths, control_file, task_ids):
         cosmotherm_properties.run_local(config.model_copy(update={"input": task_input}))
 
 
-def test_failed_grouped_rerun_is_reported_despite_stored_result(tmp_path, monkeypatch, caplog):
+def test_grouped_rerun_with_missing_state_updates_same_result(tmp_path, monkeypatch):
     results = tmp_path / "results"
     cpd = _make_glycine(results)
     calls = []
@@ -256,70 +271,17 @@ def test_failed_grouped_rerun_is_reported_despite_stored_result(tmp_path, monkey
         _fake_calculation(calls),
     )
     config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
-    config.submission_config.submit = True
-    config.submission_config.wait = True
-    _submit_with_local_task_array(monkeypatch, results)
-    with caplog.at_level(logging.INFO):
-        cosmotherm_properties.submit(config)
-    assert "succeeded for 1/1 tasks" in caplog.text
+    cosmotherm_properties.run_local(config)
 
     (cpd.results_dir / "gly_ZH_c0.cosmo").unlink()
-    caplog.clear()
-    with caplog.at_level(logging.INFO):
-        cosmotherm_properties.submit(config)
-    assert "succeeded for 0/1 tasks" in caplog.text
-    assert any(
-        record.levelno == logging.ERROR
-        and "gly | gly_ZH: cosmo_logp failed in the current attempt" in record.message
-        for record in caplog.records
-    )
-    # The value of the earlier run is kept, not deleted.
-    assert cpd.read_molecule_properties().values.tolist() == [
-        ["gly | gly_ZH", "", "ensemble_cosmo_logp", "3.0"]
+    cosmotherm_properties.run_local(config)
+    assert calls == [
+        ("cosmo_logp", ["gly_c0", "gly_c1", "gly_ZH_c0"]),
+        ("cosmo_logp", ["gly_c0", "gly_c1"]),
     ]
-
-
-def test_report_requires_current_success_of_each_task(tmp_path, monkeypatch, caplog):
-    results = tmp_path / "results"
-    gly = _make_glycine(results, "gly")
-    ala = _make_glycine(results, "ala")
-    ala.add_properties_to_molecule_csv(
-        ["ala", "ala_ZH"], {"ensemble_cosmo_logp": ScalarProperty(1.0)}
-    )
-    calls = []
-    fake = _fake_calculation(calls)
-
-    def run_cosmo_calculation(conformer_cosmo_files, config):
-        if config.backend == "cosmo_logp" and conformer_cosmo_files[0].stem.startswith("ala"):
-            raise RuntimeError("COSMOtherm failed")
-        return fake(conformer_cosmo_files, config)
-
-    monkeypatch.setattr(
-        cosmotherm_properties.cosmo_properties, "run_cosmo_calculation", run_cosmo_calculation
-    )
-    config = _config(
-        results, [LOGP_TASK, DESCRIPTOR_TASK], states={"charges": [0]}, group_by="charge"
-    )
-    options = config.cosmo_property_options
-    worker_paths = cosmotherm_properties.get_worker_paths(config)
-    assert [cpd_dir.dir for cpd_dir, _sdf, _log in worker_paths] == [ala.dir, gly.dir]
-    control_file = submission_files.get_task_control_file(results, "attempt")
-    submission_files.write_task_control(worker_paths, control_file)
-
-    _run_task_array(config, worker_paths, control_file, [2])
-    status = submission_files.read_task_status(control_file)
-    with caplog.at_level(logging.INFO):
-        assert not cosmotherm_properties.report_attempt(worker_paths, options, status)
-    assert "succeeded for 2/4 tasks" in caplog.text
-    assert "ala | ala_ZH: no outcome recorded for the current attempt" in caplog.text
-
-    _run_task_array(config, worker_paths, control_file, [1])
-    status = submission_files.read_task_status(control_file)
-    caplog.clear()
-    with caplog.at_level(logging.INFO):
-        assert not cosmotherm_properties.report_attempt(worker_paths, options, status)
-    assert "succeeded for 3/4 tasks" in caplog.text
-    assert "ala | ala_ZH: cosmo_logp failed in the current attempt" in caplog.text
+    assert cpd.read_molecule_properties().values.tolist() == [
+        ["gly | gly_ZH", "", "ensemble_cosmo_logp", "2.0"]
+    ]
 
 
 def test_grouped_task_array_slices_calculate_each_group_once(tmp_path, monkeypatch):
@@ -352,6 +314,7 @@ def test_grouped_task_array_slices_calculate_each_group_once(tmp_path, monkeypat
         ["gly_A_c0"],
         ["gly_c0", "gly_c1", "gly_ZH_c0"],
     ]
+    assert not list(tmp_path.rglob("*_status_*.json"))
 
 
 def test_check_uses_group_scope_labels(tmp_path, caplog):
@@ -364,22 +327,46 @@ def test_check_uses_group_scope_labels(tmp_path, caplog):
     worker_paths = cosmotherm_properties.get_worker_paths(config)
     tasks = config.cosmo_property_options.calculation_tasks
     with caplog.at_level(logging.INFO):
-        assert check_results.check_cosmotherm_calculation(
-            worker_paths, tasks, ["gly | gly_ZH"], [[True]]
-        )
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["gly | gly_ZH"])
     assert "succeeded for 1/1" in caplog.text
 
 
+@pytest.mark.parametrize("wait", [False, True])
+def test_submit_checks_stored_group_results_only_when_waiting(tmp_path, monkeypatch, wait):
+    results = tmp_path / "results"
+    _make_glycine(results)
+    config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
+    config.submission_config.wait = wait
+    worker_paths = cosmotherm_properties.get_worker_paths(config)
+    monkeypatch.setattr(cosmotherm_properties, "get_worker_paths", lambda _config: worker_paths)
+    submit = MagicMock()
+    check = MagicMock()
+    monkeypatch.setattr(cosmotherm_properties.submission, "submit", submit)
+    monkeypatch.setattr(cosmotherm_properties, "check_cosmotherm_calculation", check)
+
+    cosmotherm_properties.submit(config)
+
+    submit.assert_called_once_with(
+        worker_paths=worker_paths, config=config, command=cosmotherm_properties.COMMAND
+    )
+    if wait:
+        check.assert_called_once_with(
+            worker_paths, config.cosmo_property_options.calculation_tasks, ["gly | gly_ZH"]
+        )
+    else:
+        check.assert_not_called()
+
+
 def _submit_with_local_task_array(monkeypatch, results):
-    def fake_submit(worker_paths, config, command, task_uid):
-        control_file = submission_files.get_task_control_file(results, task_uid)
+    def fake_submit(worker_paths, config, command):
+        control_file = results / "control.json"
         num_tasks = submission_files.write_task_control(worker_paths, control_file)
-        _run_task_array(config, worker_paths, control_file, range(1, num_tasks + 1))
+        _run_task_array(config, control_file, range(1, num_tasks + 1))
 
     monkeypatch.setattr(cosmotherm_properties.submission, "submit", fake_submit)
 
 
-def test_group_with_missing_registered_conformer_fails(tmp_path, monkeypatch, caplog):
+def test_submitted_group_skips_missing_registered_conformer(tmp_path, monkeypatch):
     results = tmp_path / "results"
     cpd = _make_glycine(results)
     for suffix in (".sdf", ".cosmo"):
@@ -390,32 +377,27 @@ def test_group_with_missing_registered_conformer_fails(tmp_path, monkeypatch, ca
         "run_cosmo_calculation",
         _fake_calculation(calls),
     )
-    store = []
-    monkeypatch.setattr(
-        compound_dir.CpdDir, "add_properties_to_molecule_csv", lambda *args: store.append(args)
-    )
     _submit_with_local_task_array(monkeypatch, results)
     config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
     config.submission_config.submit = True
     config.submission_config.wait = True
 
-    with caplog.at_level(logging.INFO):
-        cosmotherm_properties.submit(config)
-    assert calls == []
-    assert store == []
-    assert "succeeded for 0/1 tasks" in caplog.text
-    assert "gly | gly_ZH: cosmo_logp failed in the current attempt" in caplog.text
-    (status_file,) = (results / submission_files.SCRATCH_DIR_NAME).glob("*_status_*.json")
-    assert list(json.loads(status_file.read_text()).values()) == [[False]]
+    cosmotherm_properties.submit(config)
+    assert calls == [("cosmo_logp", ["gly_c0", "gly_ZH_c0"])]
+    assert cpd.read_molecule_properties().values.tolist() == [
+        ["gly | gly_ZH", "", "ensemble_cosmo_logp", "2.0"]
+    ]
+    assert not list(results.rglob("*_status_*.json"))
     assert "gly_c1.sdf" in (cpd.log_dir / "gly_c0.log").read_text()
 
 
-def test_group_without_any_selected_result_file_is_kept_as_failed(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("group_by", ["state", "charge"])
+def test_scopes_without_any_cosmo_file_are_skipped(tmp_path, monkeypatch, caplog, group_by):
     results = tmp_path / "results"
     gly = _make_glycine(results)
-    for path in gly.results_dir.glob("gly_c*.*"):
-        path.unlink()
-    (gly.results_dir / "gly_ZH_c0.sdf").unlink()
+    for state in ("gly", "gly_ZH"):
+        for sdf_file in gly.registry_handler.get_result_files(state):
+            sdf_file.with_suffix(".cosmo").unlink()
     # A selected state without any registered result conformer.
     ala = create_cpd_dir(results / "ala", create_new=True)
     _add_state(ala, "ala", "CC(N)C(=O)O", 0)
@@ -425,20 +407,36 @@ def test_group_without_any_selected_result_file_is_kept_as_failed(tmp_path, monk
         "run_cosmo_calculation",
         _fake_calculation(calls),
     )
-    config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by="charge")
-    worker_paths = cosmotherm_properties.get_worker_paths(config)
-    assert [(cpd_dir.dir, sdf_file) for cpd_dir, sdf_file, _log in worker_paths] == [
-        (ala.dir, ala.input_dir / "ala.sdf"),
-        (gly.dir, gly.results_dir / "gly_c0.sdf"),
-    ]
-
-    with caplog.at_level(logging.INFO):
+    config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by=group_by)
+    assert cosmotherm_properties.get_worker_paths(config) == []
+    with caplog.at_level(logging.WARNING):
         cosmotherm_properties.run_local(config)
     assert calls == []
-    assert "succeeded for 0/2 tasks" in caplog.text
-    assert "ala: cosmo_logp failed in the current attempt" in caplog.text
-    assert "gly | gly_ZH: cosmo_logp failed in the current attempt" in caplog.text
+    assert "No COSMO files found for ala" in caplog.text
+    assert "No COSMO files found for gly" in caplog.text
+    assert gly.read_molecule_properties().empty
 
     # Selecting no registered state is not a failure: there is nothing to schedule.
     no_match = _config(results, [LOGP_TASK], states={"charges": [2]}, group_by="charge")
     assert cosmotherm_properties.get_worker_paths(no_match) == []
+
+
+@pytest.mark.parametrize("group_by", ["state", "charge"])
+def test_logp_uses_available_cosmo_without_sdf(tmp_path, monkeypatch, group_by):
+    results = tmp_path / "results"
+    cpd = _make_glycine(results)
+    (cpd.results_dir / "gly_c0.sdf").unlink()
+    calls = []
+    monkeypatch.setattr(
+        cosmotherm_properties.cosmo_properties,
+        "run_cosmo_calculation",
+        _fake_calculation(calls),
+    )
+    config = _config(results, [LOGP_TASK], states={"charges": [0]}, group_by=group_by)
+    cosmotherm_properties.run_local(config)
+    expected = (
+        [["gly_c0", "gly_c1", "gly_ZH_c0"]]
+        if group_by == "charge"
+        else [["gly_c0", "gly_c1"], ["gly_ZH_c0"]]
+    )
+    assert sorted(files for _backend, files in calls) == sorted(expected)

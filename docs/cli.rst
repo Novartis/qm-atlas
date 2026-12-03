@@ -312,14 +312,15 @@ pool states into one COSMOtherm solute ensemble per compound and charge:
   group label, e.g. ``mol | mol_ZH`` (member names sorted, ``Reference_ID``
   empty); a group with a single state is stored under that state's name.
   Per-conformer results (descriptors, PSA) are written to each original conformer.
-* If the SDF or COSMO file of any result conformer registered for a group
-  (including optimized reference results) is missing, the group is still
-  scheduled but not calculated, and it is reported as failed rather than storing
-  a partial ensemble under the group label. With ``group_by: state``, conformers
-  without a COSMO file are skipped with a warning.
-* The completion report, logged after a local run or a waited submission, counts
-  a task only if it succeeded in that run. Values stored by earlier runs are kept
-  but do not count as success.
+* In both grouping modes, missing COSMO files and states with none are skipped
+  with warnings. A scope is calculated as long as at least one registered
+  conformer has a COSMO file; otherwise it is skipped. COSMO inputs do not require
+  the corresponding SDF to exist, as in ``cosmo_pka``; writing per-conformer
+  results still requires the original SDF. Group labels continue to identify
+  all selected states, including those omitted for lack of COSMO files.
+* After a waited submission, the result check inspects the stored properties.
+  These may include values from earlier runs; it does not track whether the
+  current attempt produced them. Calculation errors are logged in the task logs.
 * Use a distinct ``property_prefix`` for grouped tasks (``ensemble_cosmo_logp``
   above), so grouped and per-state results of the same task remain separate,
   and list the grouped property names in ``summarize``'s
