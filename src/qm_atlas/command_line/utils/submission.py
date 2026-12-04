@@ -185,7 +185,16 @@ def submit(
     config: BaseInterfaceConfig,
     command: str,
 ) -> str | None:
+    """Submit *worker_paths* as a task array running *command*.
 
+    Args:
+        worker_paths: The work items, split into tasks of ``jobs_per_task`` items.
+        config: The command configuration, rewritten to read the task control file.
+        command: The CLI command each task runs.
+
+    Returns:
+        str | None: The job ID.
+    """
     new_config = config.model_copy()
     if new_config.input.results_directory is None:
         raise ValueError(

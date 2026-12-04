@@ -11,18 +11,23 @@
 ##                                  COSMO) that write the .cosmo files. We also
 ##                                  calculate Turbomole Fukui indices and NMR shieldings
 ##                                  for every conformer in this step.
-##   4. cosmotherm_properties     — commonly used COSMO-RS properties (logP, ΔG_solv,
+##   4. cosmotherm_properties     — logP of the pooled charge-0 state ensemble.
+##   5. cosmotherm_properties     — per-state COSMO-RS properties (ΔG_solv,
 ##                                  per-conformer descriptors/energies, PSA).
-##   5. conformer_properties      — Jaguar hydrogen-abstraction energies, run
+##   6. conformer_properties      — Jaguar hydrogen-abstraction energies, run
 ##                                  ONLY on the single lowest-energy conformer
-##                                  (ranked by the COSMO-RS energy from step 4).
+##                                  (ranked by the COSMO-RS energy from step 5).
 ##                                  The expensive method is
 ##                                  applied to one representative conformer rather
 ##                                  than the whole ensemble.
-##   6. calculate_boltzmann_weights — per-conformer Boltzmann weights from the
+##   7. calculate_boltzmann_weights — per-conformer Boltzmann weights from the
 ##                                  COSMO-RS energies.
-##   7. aggregate_conformer_properties — Boltzmann-weighted averages of the
+##   8. aggregate_conformer_properties — Boltzmann-weighted averages of the
 ##                                  per-conformer properties (Fukui, NMR).
+##   9. summarize, collect          — export all stored state/reference properties
+##                                  and pKas as <compound>_summary.csv and
+##                                  <compound>_summary_wide.csv, collected into
+##                                  summary.csv and summary_wide.csv.
 ##
 ## To run this pipeline, you can use the following command, which injects the
 ## input file and results directory:
@@ -61,7 +66,22 @@ steps:
           basis: def2-TZVP
 
   - command: cosmotherm_properties
-    # the usual COSMO-RS properties calculated from the .cosmo files. The
+    # logP of the charge-0 ensemble: the COSMO files of all neutral and zwitterionic
+    # states of a compound are pooled into one COSMOtherm solute ensemble. The result
+    # is stored as "ensemble_cosmo_logp" under the group label, e.g. "mol | mol_ZH"
+    # (only "mol" when a compound has a single charge-0 state).
+    submission_config:
+      submit: true
+    cosmo_property_options:
+      states:
+        charges: [0]
+      group_by: charge
+      calculation_tasks:
+        - backend: "cosmo_logp"
+          property_prefix: "ensemble_"
+
+  - command: cosmotherm_properties
+    # the usual per-state COSMO-RS properties calculated from the .cosmo files. The
     # cosmo_descriptors task writes a per-conformer COSMO-RS energy
     # ("cosmo_water_E_COSMO+dE+Mu") that is reused for conformer ranking and
     # Boltzmann weighting further down.
@@ -69,7 +89,6 @@ steps:
       submit: true
     cosmo_property_options:
       calculation_tasks:
-        - backend: "cosmo_logp"
         - backend: "cosmo_delta_g"
           solvent_name: "water"
         - backend: "cosmo_descriptors"
@@ -140,3 +159,14 @@ steps:
           operations:
             - operation: boltzmann_mean
               weight_property: "boltzmann_weight"
+
+  # Include all stored state/reference properties, including the aggregates above.
+  # Other conformer-only properties remain in the conformer table and SDFs.
+  - command: summarize
+    summary_options:
+      # Report the grouped logP in the batch-wide "ensemble_cosmo_logp" column,
+      # also for compounds with a single charge-0 state.
+      charge_groups:
+        properties: [ensemble_cosmo_logp]
+
+  - command: collect

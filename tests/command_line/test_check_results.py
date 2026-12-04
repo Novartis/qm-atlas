@@ -176,7 +176,7 @@ def test_check_cosmotherm_calculation_descriptors_success(glycine_cpd_dir, caplo
     tasks = [CosmoDescriptorsConfig(solvent_name="water")]
 
     with caplog.at_level("INFO"):
-        check_results.check_cosmotherm_calculation(worker_paths, tasks)
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["glycine"])
 
     assert any("succeeded for 1/1" in rec.message for rec in caplog.records)
 
@@ -188,7 +188,7 @@ def test_check_cosmotherm_calculation_descriptors_missing(glycine_cpd_dir, caplo
     tasks = [CosmoDescriptorsConfig(solvent_name="acetone")]
 
     with caplog.at_level("INFO"):
-        check_results.check_cosmotherm_calculation(worker_paths, tasks)
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["glycine"])
 
     assert any("succeeded for 0/1" in rec.message for rec in caplog.records)
     assert any("misses" in rec.message for rec in caplog.records)
@@ -201,9 +201,21 @@ def test_check_cosmotherm_calculation_whole_molecule_csv(glycine_cpd_dir, caplog
     tasks = [CosmoLogPConfig()]
 
     with caplog.at_level("INFO"):
-        check_results.check_cosmotherm_calculation(worker_paths, tasks)
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["glycine"])
 
     assert any("succeeded for 1/1" in rec.message for rec in caplog.records)
+
+
+def test_check_cosmotherm_calculation_missing_conformer(empty_glycine_cpd_dir, caplog):
+    missing_sdf = empty_glycine_cpd_dir.results_dir / "glycine_c0.sdf"
+    worker_paths = [(empty_glycine_cpd_dir, missing_sdf, _dummy_log(empty_glycine_cpd_dir))]
+    tasks = [CosmoDescriptorsConfig(solvent_name="water")]
+
+    with caplog.at_level("INFO"):
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["glycine"])
+
+    assert any("succeeded for 0/1" in rec.message for rec in caplog.records)
+    assert any("missing result file" in rec.message for rec in caplog.records)
 
 
 def test_check_cosmotherm_calculation_whole_molecule_csv_missing(glycine_cpd_dir, caplog):
@@ -213,7 +225,7 @@ def test_check_cosmotherm_calculation_whole_molecule_csv_missing(glycine_cpd_dir
     tasks = [CosmoLogPConfig(property_prefix="absent_")]
 
     with caplog.at_level("INFO"):
-        check_results.check_cosmotherm_calculation(worker_paths, tasks)
+        check_results.check_cosmotherm_calculation(worker_paths, tasks, ["glycine"])
 
     assert any("succeeded for 0/1" in rec.message for rec in caplog.records)
 

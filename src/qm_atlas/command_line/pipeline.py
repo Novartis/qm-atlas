@@ -97,6 +97,7 @@ from qm_atlas.command_line.pages import (
     read_input,
     rescoss_conformers,
     solvent_screening,
+    summarize,
 )
 from qm_atlas.command_line.utils.submission import (
     parse_time,
@@ -152,6 +153,7 @@ STEP_REGISTRY: dict[str, tuple[Any, type[BaseModel]]] = {
         aggregate_conformer_properties.main,
         aggregate_conformer_properties.AggregateConformerPropertiesInterfaceConfig,
     ),
+    "summarize": (summarize.main, summarize.SummarizeInterfaceConfig),
     "align": (
         align.main,
         align.AlignInterfaceConfig,
@@ -179,6 +181,7 @@ _INTERFACE_INPUT_COMMANDS = {
     "cocrystal_screening",
     "calculate_boltzmann_weights",
     "aggregate_conformer_properties",
+    "summarize",
     "align",
     "collect",
 }

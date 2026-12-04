@@ -13,14 +13,16 @@ references in the strain run.
 
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 from context import create_homedir_tmp_path  # pylint: disable=import-error
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from qm_atlas.command_line.file_interface import compound_dir
+from qm_atlas.command_line.file_interface import compound_dir, input_file
 from qm_atlas.command_line.pages import add_reference_conformers as page
 
 ETHANOL_SMILES = "CCO"  # CHEMBL545
@@ -41,10 +43,17 @@ def _ethanol_3d(name="ethanol"):
 # ---------------------------------------------------------------------------
 
 
+def _mock_cpd_dir(states):
+    cpd_dir = MagicMock()
+    cpd_dir.registry_handler.get_registry.return_value = {
+        name: SimpleNamespace(smiles=smiles) for name, smiles in states.items()
+    }
+    return cpd_dir
+
+
 def test_register_matches_single_owner_and_registers(monkeypatch, tmp_path):
     mol = _ethanol_3d()
-    cpd_dir = MagicMock()
-    cpd_dir.find_state_by_mol.return_value = "ethanol"  # matches (does not raise)
+    cpd_dir = _mock_cpd_dir({"ethanol": ETHANOL_SMILES})
     cpd_dir.add_reference_input.return_value = Path("ref.sdf")
     monkeypatch.setattr(page, "_find_cpd_dirs", lambda results_dir: [cpd_dir])
 
@@ -57,8 +66,7 @@ def test_register_matches_single_owner_and_registers(monkeypatch, tmp_path):
 
 def test_register_skips_when_no_match(monkeypatch, tmp_path):
     mol = _ethanol_3d()
-    cpd_dir = MagicMock()
-    cpd_dir.find_state_by_mol.side_effect = ValueError("no match")
+    cpd_dir = _mock_cpd_dir({"ethane": "CC"})
     monkeypatch.setattr(page, "_find_cpd_dirs", lambda results_dir: [cpd_dir])
 
     page.register_reference_conformers(tmp_path, [mol])
@@ -68,9 +76,8 @@ def test_register_skips_when_no_match(monkeypatch, tmp_path):
 
 def test_register_skips_when_ambiguous(monkeypatch, tmp_path):
     mol = _ethanol_3d()
-    cpd_a, cpd_b = MagicMock(), MagicMock()
-    cpd_a.find_state_by_mol.return_value = "ethanol"
-    cpd_b.find_state_by_mol.return_value = "ethanol"  # two owners -> ambiguous
+    cpd_a = _mock_cpd_dir({"ethanol": ETHANOL_SMILES})
+    cpd_b = _mock_cpd_dir({"ethanol": ETHANOL_SMILES})
     monkeypatch.setattr(page, "_find_cpd_dirs", lambda results_dir: [cpd_a, cpd_b])
 
     page.register_reference_conformers(tmp_path, [mol])
@@ -149,12 +156,12 @@ def test_main_reads_inputs_and_registers(monkeypatch, tmp_path):
     mols = [_ethanol_3d()]
     monkeypatch.setattr(page, "apply_software_config", lambda _p: None)
     monkeypatch.setattr(page, "setup_logging", lambda **_k: None)
-    monkeypatch.setattr(page.input_file, "read_all_molecules", lambda files, cfg: mols)
+    monkeypatch.setattr(page.input_file, "read_all_molecules", lambda files, cfg, **_kwargs: mols)
     registered = {}
     monkeypatch.setattr(
         page,
         "register_reference_conformers",
-        lambda results_directory, reference_conformers: registered.update(
+        lambda results_directory, reference_conformers, occurrences: registered.update(
             dir=results_directory, mols=reference_conformers
         ),
     )
@@ -168,3 +175,102 @@ def test_main_reads_inputs_and_registers(monkeypatch, tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_reference_name_selects_among_identical_states_of_one_compound():
+    tmp_path = create_homedir_tmp_path()
+    results = tmp_path / "results"
+    cpd_dir = compound_dir.create_cpd_dir(results / "eth", create_new=True)
+    _register_smiles_state(cpd_dir, "eth_x", ETHANOL_SMILES)
+    _register_smiles_state(cpd_dir, "eth_y", ETHANOL_SMILES)
+    occurrences = page.register_reference_conformers(
+        results, [_ethanol_3d("eth_y"), _ethanol_3d("eth")]
+    )
+    assert [o.status for o in occurrences] == ["registered", "unmapped"]
+    cpd_dir = compound_dir.create_cpd_dir(results / "eth")
+    assert cpd_dir.get_reference_ids("eth_y") == ["eth_y_ref_0"]
+    assert cpd_dir.get_reference_ids("eth_x") == []
+    shutil.rmtree(tmp_path)
+
+
+def test_direct_registration_disambiguates_by_normalized_name():
+    tmp_path = create_homedir_tmp_path()
+    results = tmp_path / "results"
+    cpd_dir = compound_dir.create_cpd_dir(results / "eth", create_new=True)
+    _register_smiles_state(cpd_dir, "eth_one", ETHANOL_SMILES)
+    _register_smiles_state(cpd_dir, "eth_two", ETHANOL_SMILES)
+    (occurrence,) = page.register_reference_conformers(results, [_ethanol_3d("eth one")])
+    assert occurrence.original_name == "eth one"
+    assert occurrence.normalized_name == "eth_one"
+    assert (occurrence.state_name, occurrence.reference_id) == ("eth_one", "eth_one_ref_0")
+    assert compound_dir.create_cpd_dir(results / "eth").get_reference_ids("eth_two") == []
+    shutil.rmtree(tmp_path)
+
+
+def _ethanol_2d(name):
+    mol = Chem.AddHs(Chem.MolFromSmiles(ETHANOL_SMILES))
+    mol.SetProp("_Name", name)
+    return mol
+
+
+@pytest.mark.parametrize("order", [("3d", "2d"), ("2d", "3d")])
+def test_merged_reference_records_are_validated_individually(monkeypatch, order):
+    tmp_path = create_homedir_tmp_path()
+    results = tmp_path / "results"
+    cpd_dir = compound_dir.create_cpd_dir(results / "eth", create_new=True)
+    _register_smiles_state(cpd_dir, "eth", ETHANOL_SMILES)
+    sdf = tmp_path / "refs.sdf"
+    makers = {"3d": _ethanol_3d, "2d": _ethanol_2d}
+    with Chem.SDWriter(str(sdf)) as writer:
+        for kind in order:
+            writer.write(makers[kind]("eth"))
+    monkeypatch.setattr(page, "apply_software_config", lambda _p: None)
+    monkeypatch.setattr(page, "setup_logging", lambda **_k: None)
+    page.main(
+        config=page.ReferenceConformersInputConfig(input_file=[sdf], results_directory=results)
+    )
+    table = pd.read_csv(results / input_file.INPUT_TABLE_FILE, dtype=str, keep_default_na=False)
+    expected = {"3d": ("registered", "eth_ref_0"), "2d": ("rejected", "")}
+    assert table["Status"].tolist() == [expected[kind][0] for kind in order]
+    assert table["Reference_ID"].tolist() == [expected[kind][1] for kind in order]
+    assert table["Source_Record"].tolist() == ["1", "2"]
+    shutil.rmtree(tmp_path)
+
+
+def test_reference_provenance_traces_each_merged_occurrence(monkeypatch):
+    tmp_path = create_homedir_tmp_path()
+    results = tmp_path / "results"
+    for name in ("eth_a", "eth_b"):
+        cpd_dir = compound_dir.create_cpd_dir(results / name, create_new=True)
+        _register_smiles_state(cpd_dir, name, ETHANOL_SMILES)
+    sdf = tmp_path / "refs.sdf"
+    with Chem.SDWriter(str(sdf)) as writer:
+        for name in ("eth_b", "eth_a", "other"):
+            writer.write(_ethanol_3d(name))
+    monkeypatch.setattr(page, "apply_software_config", lambda _p: None)
+    monkeypatch.setattr(page, "setup_logging", lambda **_k: None)
+    config = page.ReferenceConformersInputConfig(input_file=[sdf], results_directory=results)
+    page.main(config=config)
+    page.main(config=config)
+    table = pd.read_csv(results / input_file.INPUT_TABLE_FILE, dtype=str, keep_default_na=False)
+    assert table["Input_Kind"].tolist() == ["reference"] * 6
+    assert table["Source_File"].tolist() == [str(sdf.resolve())] * 6
+    assert table["Source_Record"].tolist() == ["1", "2", "3"] * 2
+    assert table["Original_Name"].tolist() == ["eth_b", "eth_a", "other"] * 2
+    assert table["Compound_Directory"].tolist() == ["eth_b", "eth_a", ""] * 2
+    assert table["Reference_ID"].tolist() == [
+        "eth_b_ref_0",
+        "eth_a_ref_0",
+        "",
+        "eth_b_ref_1",
+        "eth_a_ref_1",
+        "",
+    ]
+    assert table["Status"].tolist() == ["registered", "registered", "unmapped"] * 2
+    assert "eth_a/eth_a" in table["Error"][2]
+    ref_file = compound_dir.create_cpd_dir(results / "eth_a").get_reference_input(
+        "eth_a", "eth_a_ref_0"
+    )
+    ref_mol = next(iter(Chem.SDMolSupplier(str(ref_file), removeHs=False)))
+    assert ref_mol.GetProp(compound_dir.INPUT_NAME_PROPERTY) == "eth_a"
+    shutil.rmtree(tmp_path)

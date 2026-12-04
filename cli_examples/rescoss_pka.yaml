@@ -41,11 +41,26 @@ steps:
           use_cosmo: true
 
   - command: cosmotherm_properties
+    # logP of the charge-0 ensemble: the COSMO files of all neutral and zwitterionic
+    # states of a compound are pooled into one COSMOtherm solute ensemble. The result
+    # is stored as "ensemble_cosmo_logp" under the group label, e.g. "mol | mol_ZH"
+    # (only "mol" when a compound has a single charge-0 state).
+    submission_config:
+      submit: true
+    cosmo_property_options:
+      states:
+        charges: [0]
+      group_by: charge
+      calculation_tasks:
+        - backend: "cosmo_logp"
+          property_prefix: "ensemble_"
+
+  - command: cosmotherm_properties
+    # per-state COSMO-RS properties of every registered state.
     submission_config:
       submit: true
     cosmo_property_options:
       calculation_tasks:
-        - backend: "cosmo_logp"
         - backend: "cosmo_delta_g"
           solvent_name: "water"
         - backend: "cosmo_delta_g"
@@ -64,3 +79,15 @@ steps:
     cosmo_pka_options:
       mode: macro
       solvent_name: h2o
+
+  # Include all stored state/reference properties and both pKa calculation methods.
+  # pKa transitions appear in <compound>_summary_wide.csv (collected into
+  # summary_wide.csv) and the detailed pKa table.
+  - command: summarize
+    summary_options:
+      # Report the grouped logP in the batch-wide "ensemble_cosmo_logp" column,
+      # also for compounds with a single charge-0 state.
+      charge_groups:
+        properties: [ensemble_cosmo_logp]
+
+  - command: collect

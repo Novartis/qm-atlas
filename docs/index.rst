@@ -30,6 +30,7 @@ Where to go next
 * :doc:`usage` — installation and next steps.
 * :doc:`software_config` — connecting ``qm_atlas`` to external software.
 * :doc:`cli` — the command-line interface and the ``pipeline`` command.
+* :doc:`results_directory` — result files, directory layout, and collected output.
 * :doc:`api/index` — the Python API (highlights + full reference).
 
 .. toctree::
@@ -39,6 +40,7 @@ Where to go next
    usage
    software_config
    cli
+   results_directory
    api/index
 
 Indices and tables

@@ -6,14 +6,11 @@ specific work items (e.g., molecules, calculations) that should be processed by 
 """
 
 import json
-import logging
 import math
 from pathlib import Path
 from typing import Any
 
 from qm_atlas.command_line.file_interface import compound_dir
-
-_logger = logging.getLogger(__name__)
 
 SCRATCH_DIR_NAME = "qm_atlas_submissions"
 

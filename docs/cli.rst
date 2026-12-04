@@ -69,7 +69,9 @@ single stage of a workflow. The available step commands include:
    * - ``calculate_boltzmann_weights``
      - Per-conformer Boltzmann weights from a calculated energy property.
    * - ``aggregate_conformer_properties``
-     - Aggregate per-conformer properties into per-state values.
+     - Aggregate per-conformer properties into per-state or per-reference values.
+   * - ``summarize``
+     - Write long and wide property/pKa summaries in each compound directory.
    * - ``collect``
      - Collect results into a single directory.
 
@@ -83,6 +85,10 @@ Every command accepts ``--help`` to print its own options:
    qm-atlas --help                 # global options and command list
    qm-atlas pipeline --help        # options for the pipeline command
    qm-atlas fast_conformers --help # options for an individual step
+
+Run ``qm-atlas collect --help`` for the collected directory layout and filenames.
+See :doc:`results_directory` for the working results directory, CSV schemas, and
+the distinction between local summaries and combined exports.
 
 Skipping already-computed work
 ------------------------------
@@ -198,7 +204,8 @@ it — copy one as a starting point and adapt it to your needs.
        energies as the reference.
    * - ``cli_examples/rescoss_properties.yaml``
      - ReSCoSS conformer generation followed by COSMOtherm property
-       calculations (logP, ΔG_solv, descriptors, PSA).
+       calculations (logP of the charge-0 state ensemble, per-state ΔG_solv,
+       descriptors, PSA). See :ref:`cosmo-state-groups`.
    * - ``cli_examples/complex_properties.yaml``
      - Multi-property pipeline: ReSCoSS + COSMO properties, Turbomole Fukui and
        NMR shieldings, a Jaguar calculation run on only the lowest-energy
@@ -274,6 +281,53 @@ The ``complex_properties`` example in full:
 .. literalinclude:: ../cli_examples/property_calculation_workflow.yaml
    :language: yaml
    :caption: cli_examples/property_calculation_workflow.yaml
+
+.. _cosmo-state-groups:
+
+COSMOtherm state selection and charge-group ensembles
+-----------------------------------------------------
+
+``cosmotherm_properties`` calculates every registered state separately by
+default. ``cosmo_property_options`` can restrict the states by formal charge and
+pool states into one COSMOtherm solute ensemble per compound and charge:
+
+.. code-block:: yaml
+
+   - command: cosmotherm_properties
+     cosmo_property_options:
+       states:
+         charges: [0]         # omit for all registered states
+       group_by: charge       # default: state
+       calculation_tasks:
+         - backend: "cosmo_logp"
+           property_prefix: "ensemble_"
+
+* ``states.charges`` uses the formal charge from the registry; ``0`` includes
+  nonionic neutral states and zwitterions. Selection and grouping apply to every
+  COSMO backend.
+* ``group_by: charge`` passes the COSMO files of all selected states with the
+  same charge, including optimized reference results, to one COSMOtherm
+  calculation. It is scheduled as one work item per compound and charge, also
+  when submitted as a task array. Whole-molecule results are stored under the
+  group label, e.g. ``mol | mol_ZH`` (member names sorted, ``Reference_ID``
+  empty); a group with a single state is stored under that state's name.
+  Per-conformer results (descriptors, PSA) are written to each original conformer.
+* In both grouping modes, missing COSMO files and states with none are skipped
+  with warnings. A scope is calculated as long as at least one registered
+  conformer has a COSMO file; otherwise it is skipped. COSMO inputs do not require
+  the corresponding SDF to exist, as in ``cosmo_pka``; writing per-conformer
+  results still requires the original SDF. Group labels continue to identify
+  all selected states, including those omitted for lack of COSMO files.
+* After a waited submission, the result check inspects the stored properties.
+  These may include values from earlier runs; it does not track whether the
+  current attempt produced them. Calculation errors are logged in the task logs.
+* Use a distinct ``property_prefix`` for grouped tasks (``ensemble_cosmo_logp``
+  above), so grouped and per-state results of the same task remain separate,
+  and list the grouped property names in ``summarize``'s
+  ``summary_options.charge_groups.properties`` (see :doc:`results_directory`).
+
+The COSMO-RS property examples calculate logP in a separate grouped step for the
+charge-0 states, and the remaining properties per state.
 
 .. _screening-existing-results:
 

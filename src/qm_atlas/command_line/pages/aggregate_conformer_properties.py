@@ -29,24 +29,27 @@ Which conformers are aggregated over is controlled by the shared
 (e.g. reference results only, or an energy window above the lowest-energy
 conformer).
 
+With ``group_by: reference`` (requires ``selection.source: reference_results``)
+the results of each registered reference input are filtered and aggregated
+separately and stored under its reference ID. Every configured output is
+written, as NaN when it cannot be computed.
+
 Optionally (``representative_structure.enabled: true``), one representative
-structure per state is written next to the compound's other files. It carries
-the geometry of a selected conformer (e.g. the lowest-energy one) with the
-aggregated properties stamped onto it, so atom-based properties become per-atom
-SDF properties that RDKit re-parses onto the atoms on load.
+structure per state (``{state}{output_suffix}.sdf``) or reference
+(``{Reference_ID}{output_suffix}.sdf``) is written next to the compound's other
+files. Its geometry and aggregated properties belong to the same group.
 """
 
 import json
 import logging
-import sys
+import math
 import time
-import traceback
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import numpy as np
 from jsonargparse import ActionConfigFile, ArgumentParser  # type: ignore[attr-defined]
-from pydantic import BaseModel, Field, SerializeAsAny, field_validator
+from pydantic import BaseModel, Field, SerializeAsAny, field_validator, model_validator
 from rdkit import Chem
 
 from qm_atlas.command_line.base_config import (
@@ -219,11 +222,12 @@ class PropertyAggregationSpec(BaseModel):
 
 
 class RepresentativeStructureOptions(BaseModel):
-    """Options for emitting a single representative structure per state.
+    """Options for emitting one representative structure per aggregation group.
 
-    When enabled, one conformer per state is selected via ``geometry_selection``
+    When enabled, one conformer per state or reference is selected via ``geometry_selection``
     (e.g. ``keep_lowest: 1`` on an energy property) and written to
-    ``{state}{output_suffix}.sdf`` in the compound directory. The aggregated
+    ``{state}{output_suffix}.sdf`` or ``{Reference_ID}{output_suffix}.sdf`` in the
+    compound directory, according to ``group_by``. The aggregated
     properties are stamped onto that structure, so atom-based properties become
     per-atom SDF properties that RDKit re-parses onto the atoms on load. The file
     is not registered as a result conformer, so it never feeds back into
@@ -232,17 +236,17 @@ class RepresentativeStructureOptions(BaseModel):
 
     enabled: bool = Field(
         default=False,
-        description="Emit a representative structure per state (off by default)",
+        description="Emit a representative structure per state or reference (off by default)",
     )
     geometry_selection: ConformerSelection = Field(
         default_factory=ConformerSelection,
-        description="Selects the single conformer whose geometry represents the state "
+        description="Selects the conformer whose geometry represents the state or reference "
         "(e.g. keep_lowest: 1 on an energy property). If more than one conformer is "
         "selected, the first is used",
     )
     output_suffix: str = Field(
         default="_representative",
-        description="Suffix appended to the state name for the representative file and _Name",
+        description="Suffix appended to the state name or reference ID for the file and _Name",
     )
 
 
@@ -259,9 +263,31 @@ class AggregateConformerPropertiesOptions(BaseModel):
     )
     representative_structure: RepresentativeStructureOptions = Field(
         default_factory=RepresentativeStructureOptions,
-        description="Optionally emit one representative structure per state, carrying "
+        description="Optionally emit one representative structure per aggregation group, carrying "
         "the aggregated properties on the geometry of a selected conformer",
     )
+    group_by: Literal["state", "reference"] = Field(
+        default="state",
+        description="'state' aggregates each state; 'reference' aggregates each registered "
+        "reference input separately (requires selection.source: reference_results)",
+    )
+
+    @model_validator(mode="after")
+    def validate_options(self) -> "AggregateConformerPropertiesOptions":
+        output_names = [
+            compound_dir.validate_property_name(f"{spec.property_name}{operation.output_suffix}")
+            for spec in self.properties
+            for operation in spec.operations
+        ]
+        duplicates = sorted({name for name in output_names if output_names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                f"Aggregate output names must be unique, but {duplicates} would be written "
+                f"more than once; choose distinct output_suffix values"
+            )
+        if self.group_by == "reference" and self.selection.source != "reference_results":
+            raise ValueError("group_by: reference requires selection.source: reference_results")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -357,9 +383,10 @@ def _read_conformer_values(
     for idx, mol in enumerate(mols):
         try:
             prop = property_cls.from_mol(mol, property_name)
-        except (KeyError, ValueError):
+            value = np.asarray(prop.get_property_value(), dtype=float)
+        except (KeyError, ValueError, TypeError):
             continue
-        values.append((idx, np.asarray(prop.get_property_value(), dtype=float)))
+        values.append((idx, value))
     return values
 
 
@@ -398,32 +425,45 @@ def _to_structure_property(aggregated: np.ndarray, property_type: str) -> Proper
 
 def _aggregate_spec(
     mols: list[Chem.Mol],
+    conformer_names: list[str],
     spec: PropertyAggregationSpec,
-) -> dict[str, np.ndarray]:
+    label: str,
+) -> dict[str, np.ndarray | None]:
     """Compute all configured aggregations for a single property spec.
 
-    Returns a mapping of output property name to the aggregated array (a
-    zero-dimensional array for scalars).
+    Returns every configured output name, mapped to an aggregated array or None.
+    Conformers without finite values are omitted with a diagnostic.
     """
+    outputs: dict[str, np.ndarray | None] = {
+        f"{spec.property_name}{operation.output_suffix}": None for operation in spec.operations
+    }
     property_cls = PROPERTY_TYPE_REGISTRY[spec.property_type]
-    indexed_values = _read_conformer_values(mols, spec.property_name, property_cls)
-
-    if not indexed_values:
+    indexed_values = [
+        (idx, value)
+        for idx, value in _read_conformer_values(mols, spec.property_name, property_cls)
+        if np.all(np.isfinite(value))
+    ]
+    used = {idx for idx, _ in indexed_values}
+    omitted = [name for idx, name in enumerate(conformer_names) if idx not in used]
+    if omitted:
         _logger.warning(
-            f"Property '{spec.property_name}' not found on any selected conformer; skipping"
+            f"Property '{spec.property_name}' is missing or not finite on {omitted} of {label}; "
+            f"using the remaining {len(indexed_values)} conformer(s)"
         )
-        return {}
+    if not indexed_values:
+        return outputs
 
     stacked = _stack_values([value for _, value in indexed_values])
     if stacked is None:
         _logger.warning(
-            f"Inconsistent shapes for property '{spec.property_name}' across conformers; skipping"
+            f"Inconsistent shapes for property '{spec.property_name}' across conformers of "
+            f"{label}; writing NaN"
         )
-        return {}
+        return outputs
 
-    outputs: dict[str, np.ndarray] = {}
     for operation in spec.operations:
         output_name = f"{spec.property_name}{operation.output_suffix}"
+        context = f"'{output_name}' of {label}"
 
         if isinstance(operation, MeanAggregation):
             aggregated = boltzmann.plain_average(stacked, axis=0)
@@ -434,12 +474,16 @@ def _aggregate_spec(
         elif isinstance(operation, StdAggregation):
             aggregated = np.std(stacked, axis=0)
         elif isinstance(operation, BoltzmannMeanAggregation):
-            weights = _read_weights(mols, indexed_values, operation.weight_property)
+            weights = _read_weights(
+                mols, conformer_names, indexed_values, operation.weight_property, context
+            )
             if weights is None:
                 continue
             aggregated = boltzmann.weighted_average(stacked, weights, axis=0)
         elif isinstance(operation, BoltzmannStdAggregation):
-            weights = _read_weights(mols, indexed_values, operation.weight_property)
+            weights = _read_weights(
+                mols, conformer_names, indexed_values, operation.weight_property, context
+            )
             if weights is None:
                 continue
             weighted_mean = boltzmann.weighted_average(stacked, weights, axis=0)
@@ -458,38 +502,55 @@ def _aggregate_spec(
 
 def _read_weights(
     mols: list[Chem.Mol],
+    conformer_names: list[str],
     indexed_values: list[tuple[int, np.ndarray]],
     weight_property: str,
+    context: str,
 ) -> list[float] | None:
     """Read Boltzmann weights aligned to the conformers that carry the value.
 
-    Returns None (skipping the operation) if any contributing conformer lacks a
-    valid weight.
+    Returns None if a contributing weight is unavailable, negative, nonfinite,
+    or the weights sum to zero; the affected operation becomes NaN.
     """
     weights: list[float] = []
+    invalid: list[str] = []
     for idx, _ in indexed_values:
         try:
-            weights.append(
+            weight = float(
                 ScalarProperty.from_mol(mols[idx], weight_property).get_property_value()
             )
-        except (KeyError, ValueError):
-            _logger.warning(
-                f"Weight property '{weight_property}' missing on a selected conformer; "
-                f"skipping Boltzmann aggregation"
-            )
-            return None
+        except (KeyError, ValueError, RuntimeError):
+            weight = float("nan")
+        if not math.isfinite(weight) or weight < 0:
+            invalid.append(conformer_names[idx])
+        weights.append(weight)
+    if invalid or sum(weights) <= 0:
+        _logger.warning(
+            f"Weight property '{weight_property}' is missing or invalid on {invalid or 'all'} "
+            f"conformers; {context} is NaN"
+        )
+        return None
     return weights
 
 
-def _nan_output_properties(
+def _group_label(state_name: str, reference_id: str) -> str:
+    if reference_id:
+        return f"state '{state_name}', reference '{reference_id}'"
+    return f"state '{state_name}'"
+
+
+def _aggregation_groups(
+    cpd_dir: compound_dir.CpdDir,
+    state_name: str,
     options: AggregateConformerPropertiesOptions,
-) -> dict[str, Property]:
-    """NaN placeholder for every configured output, used when no conformer is selected."""
-    return {
-        f"{spec.property_name}{operation.output_suffix}": ScalarProperty(float("nan"))
-        for spec in options.properties
-        for operation in spec.operations
-    }
+) -> list[tuple[str, list[Path]]]:
+    """Select one state pool or each reference pool independently."""
+    if options.group_by == "state":
+        return [("", select_result_files(cpd_dir, state_name, options.selection))]
+    return [
+        (ref, select_result_files(cpd_dir, state_name, options.selection, reference_id=ref))
+        for ref in cpd_dir.get_reference_ids(state_name)
+    ]
 
 
 def run_job(
@@ -501,58 +562,79 @@ def run_job(
         _logger.warning("No properties to aggregate; nothing to do")
         return
 
-    for state_name in cpd_dir.registry_handler.get_registered_names():
-        selected_files = select_result_files(cpd_dir, state_name, options.selection)
+    groups = [
+        (state_name, reference_id, selected_files)
+        for state_name in cpd_dir.registry_handler.get_registered_names()
+        for reference_id, selected_files in _aggregation_groups(cpd_dir, state_name, options)
+    ]
+    for state_name, reference_id, selected_files in groups:
+        label = _group_label(state_name, reference_id)
         if not selected_files:
-            _logger.warning(
-                f"No conformers selected for state '{state_name}'; writing NaN aggregates"
-            )
-            cpd_dir.add_properties_to_molecule_csv(state_name, _nan_output_properties(options))
-            continue
+            _logger.warning(f"No conformers selected for {label}; writing NaN aggregates")
 
         mols = [cpd_dir.extract_mol(sdf_file) for sdf_file in selected_files]
+        conformer_names = [sdf_file.stem for sdf_file in selected_files]
 
         csv_properties: dict[str, Property] = {}
-        aggregated_arrays: dict[str, tuple[np.ndarray, str]] = {}
+        aggregated_arrays: dict[str, tuple[np.ndarray | None, str]] = {}
         for spec in options.properties:
-            for output_name, aggregated in _aggregate_spec(mols, spec).items():
-                csv_properties[output_name] = _to_output_property(aggregated, spec.property_type)
+            outputs = _aggregate_spec(mols, conformer_names, spec, label)
+            for output_name, aggregated in outputs.items():
                 aggregated_arrays[output_name] = (aggregated, spec.property_type)
+                if aggregated is None:
+                    csv_properties[output_name] = ScalarProperty(float("nan"))
+                    continue
+                csv_properties[output_name] = _to_output_property(aggregated, spec.property_type)
 
-        if csv_properties:
-            cpd_dir.add_properties_to_molecule_csv(state_name, csv_properties)
-            _logger.info(
-                f"Wrote {len(csv_properties)} aggregated properties for state '{state_name}'"
-            )
+        cpd_dir.add_properties_to_molecule_csv(
+            state_name, csv_properties, reference_id=reference_id or None
+        )
+        _logger.info(f"Wrote {len(csv_properties)} aggregated properties for {label}")
 
-        if options.representative_structure.enabled and aggregated_arrays:
+        if options.representative_structure.enabled:
             _write_representative_structure(
-                cpd_dir, state_name, options.representative_structure, aggregated_arrays
+                cpd_dir,
+                state_name,
+                reference_id,
+                options.representative_structure,
+                aggregated_arrays,
             )
 
 
 def _write_representative_structure(
     cpd_dir: compound_dir.CpdDir,
     state_name: str,
+    reference_id: str,
     options: RepresentativeStructureOptions,
-    aggregated_arrays: dict[str, tuple[np.ndarray, str]],
+    aggregated_arrays: dict[str, tuple[np.ndarray | None, str]],
 ) -> None:
     """Write a representative structure SDF carrying the aggregated properties.
 
-    The representative geometry is the conformer selected by
-    ``options.geometry_selection``; the aggregated properties are stamped onto it.
+    ``reference_id`` comes from the registry when ``group_by: reference`` is used.
+    It restricts geometry selection to that reference's results and identifies its
+    output file. State-wide aggregation passes an empty ID.
+
+    Every requested aggregate is stamped onto the selected geometry, including
+    unavailable values as NaN. If no geometry is selected, remove only the
+    group's owned representative from a previous run.
     """
-    geometry_files = select_result_files(cpd_dir, state_name, options.geometry_selection)
+    label = _group_label(state_name, reference_id)
+    geometry_files = select_result_files(
+        cpd_dir, state_name, options.geometry_selection, reference_id=reference_id or None
+    )
     if not geometry_files:
+        removed = cpd_dir.remove_representative_structure(
+            state_name, options.output_suffix, reference_id=reference_id
+        )
         _logger.warning(
-            f"No conformer selected for the representative geometry of state '{state_name}'; "
-            f"skipping representative structure"
+            f"No conformer selected for the representative geometry of {label}; "
+            f"{'removed its previous' if removed else 'skipping'} representative structure"
         )
         return
     if len(geometry_files) > 1:
         _logger.warning(
             f"Representative geometry selection returned {len(geometry_files)} conformers for "
-            f"state '{state_name}'; using '{geometry_files[0].stem}'"
+            f"{label}; using '{geometry_files[0].stem}'"
         )
 
     donor_file = geometry_files[0]
@@ -563,19 +645,31 @@ def _write_representative_structure(
         "Representative_Geometry_Source": StringProperty(donor_file.stem),
     }
     for output_name, (aggregated, property_type) in aggregated_arrays.items():
-        if property_type == "atom_based" and np.asarray(aggregated).shape[0] != n_atoms:
+        donor_mol.ClearProp(output_name)
+        donor_mol.ClearProp(f"atom.dprop.{output_name}")
+        for atom in donor_mol.GetAtoms():
+            atom.ClearProp(output_name)
+        if (
+            aggregated is not None
+            and property_type == "atom_based"
+            and np.asarray(aggregated).shape[0] != n_atoms
+        ):
             _logger.warning(
                 f"Atom-based property '{output_name}' has {np.asarray(aggregated).shape[0]} "
-                f"values but the representative geometry of state '{state_name}' has {n_atoms} "
-                f"atoms; skipping it on the representative structure"
+                f"values but the representative geometry of {label} has {n_atoms} "
+                f"atoms; writing NaN on the representative structure"
             )
-            continue
-        property_dict[output_name] = _to_structure_property(aggregated, property_type)
+            aggregated = None
+        property_dict[output_name] = (
+            ScalarProperty(float("nan"))
+            if aggregated is None
+            else _to_structure_property(aggregated, property_type)
+        )
 
     sdf_file = cpd_dir.add_representative_structure(
-        state_name, donor_mol, property_dict, options.output_suffix
+        state_name, donor_mol, property_dict, options.output_suffix, reference_id=reference_id
     )
-    _logger.info(f"Wrote representative structure for state '{state_name}' to '{sdf_file.name}'")
+    _logger.info(f"Wrote representative structure for {label} to '{sdf_file.name}'")
 
 
 def run_local(config: AggregateConformerPropertiesInterfaceConfig) -> None:
@@ -589,6 +683,7 @@ def run_local(config: AggregateConformerPropertiesInterfaceConfig) -> None:
         _logger.warning("No compound directories found to process")
         return
 
+    failed: list[str] = []
     try:
         for cpd_dir in cpd_dirs:
             cpd_dir.log_dir.mkdir(parents=True, exist_ok=True)
@@ -605,18 +700,18 @@ def run_local(config: AggregateConformerPropertiesInterfaceConfig) -> None:
             try:
                 _logger.info(f"Aggregating conformer properties for {cpd_dir.cpd_name}")
                 run_job(cpd_dir, config.aggregate_options)
-            except KeyboardInterrupt:
-                _logger.error("Got ^C while aggregating conformer properties.")
-                sys.exit()
-            except Exception as exc:  # pylint: disable=broad-except
-                _logger.error(f"Aggregating conformer properties failed for {cpd_dir.cpd_name}")
-                _logger.error(f"Got Exception {exc}")
-                _logger.error(traceback.format_exc())
+            except (ValueError, OSError) as exc:
+                _logger.error(
+                    f"Aggregating conformer properties failed for {cpd_dir.cpd_name}: {exc}"
+                )
+                failed.append(cpd_dir.cpd_name)
             finally:
                 eval_time = time.perf_counter() - start_time
                 _logger.info(f"Aggregated conformer properties in {eval_time:.2f} seconds")
     finally:
         task_files.close_task_log_handler()
+    if failed:
+        raise SystemExit(f"Aggregating conformer properties failed for: {failed}")
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ from qm_atlas.command_line.pages import (
     read_input,
     rescoss_conformers,
     solvent_screening,
+    summarize,
 )
 from qm_atlas.command_line.pipeline import main as pipeline_main
 from qm_atlas.command_line.utils import matomo
@@ -72,6 +73,7 @@ commands
  cocrystal_screening               Run COSMOtherm cocrystal screening from previously generated .cosmo files
  calculate_boltzmann_weights       Calculate per-conformer Boltzmann weights from a calculated energy property
  aggregate_conformer_properties    Aggregate per-conformer properties into per-state values (mean, Boltzmann-weighted mean, min, max)
+ summarize                         Write long and wide property/pKa summaries in each compound directory
  collect                           Collect results into a single directory (merged SDFs, cosmo archives, CSV tables)
  pipeline                          Run a multi-step pipeline from a YAML config file
  describe                          Show available options for calculators, optimizers, generators, etc.
@@ -212,6 +214,7 @@ def main(args: list[str] | None = None) -> int:
         "cocrystal_screening": cocrystal_screening.main,
         "calculate_boltzmann_weights": calculate_boltzmann_weights.main,
         "aggregate_conformer_properties": aggregate_conformer_properties.main,
+        "summarize": summarize.main,
         "collect": collect.main,
         "pipeline": pipeline_main,
         "describe": describe.main,

@@ -1,12 +1,39 @@
-"""Collect qm_atlas results into a single flat directory.
+"""Collect existing QM-ATLAS results into a flat directory.
 
-Merges the per-conformer result SDF files of every registered state into one
-SDF per state, zips the associated ``.cosmo`` files, and copies the per-compound
-CSV bookkeeping files (properties, conformer properties, pKa, and screening
-results).
+The default destination is results_directory/collected_results; use
+--output_directory to choose another location. Files are created when their
+source results exist.
+
+Output layout::
+
+    collected_results/
+        <state>.sdf
+        <state>_cosmo.zip
+        <compound>_properties.csv
+        <compound>_conformer_properties.csv
+        <compound>_pka.csv
+        <compound>_solubility_screening.csv
+        <compound>_cocrystal_screening.csv
+        all_conformer_properties.csv
+        summary.csv
+        summary_wide.csv
+        input_table.csv
+
+Each state SDF contains its generated and optimized-reference result conformers.
+Its ZIP contains available associated COSMO files. Per-compound CSVs and the
+root input_table.csv are copied unchanged. The all_conformer_properties.csv table
+concatenates conformer properties; summary.csv and summary_wide.csv concatenate the
+existing compound-local <compound>_summary.csv and <compound>_summary_wide.csv. Combined tables prepend Name, add no SMILES, and use empty cells for
+absent columns while preserving explicit NaN values.
+
+Run summarize before collect to create the local summaries. Collection does not
+calculate, summarize, or rank results; missing summaries are logged and skipped.
+Rerunning replaces combined tables and removes those with no remaining source.
+Flat filename collisions across compounds are rejected before writing.
 """
 
 import logging
+from argparse import RawDescriptionHelpFormatter
 from pathlib import Path
 from typing import Literal
 
@@ -80,7 +107,8 @@ def load_config(argv: list[str] | None = None) -> CollectInterfaceConfig:
         SystemExit: On parse errors or validation failures.
     """
     parser = ArgumentParser(
-        description="Collect Workflow — Gather qm_atlas results into a single directory.",
+        description=__doc__,
+        formatter_class=RawDescriptionHelpFormatter,
         env_prefix="qm_atlas_COLLECT_",
     )
 
@@ -125,13 +153,17 @@ def run_local(config: CollectInterfaceConfig) -> None:
     """
     cpd_dirs = extract_cpd_dirs(config.input)
     if not cpd_dirs:
-        _logger.warning("No compound directories found to collect from")
-        return
+        _logger.warning("No compound directories found; only stale combined outputs are removed")
 
     target_dir = _resolve_target_dir(config)
     _logger.info(f"Collecting results from {len(cpd_dirs)} compound directories into {target_dir}")
 
-    collect_output.collect_files(cpd_dirs, target_dir, use_v2000=config.use_v2000)
+    collect_output.collect_files(
+        cpd_dirs,
+        target_dir,
+        results_directory=config.input.results_directory,
+        use_v2000=config.use_v2000,
+    )
 
     _logger.info(f"Finished collecting results into {target_dir}")
 

@@ -1,6 +1,18 @@
 """COSMOtherm property calculation CLI.
 
 Perform COSMOtherm calculations to compute properties like logP, free energy of solvation, conformer-dependent descriptors, or PSA.
+
+``cosmo_property_options.states.charges`` selects the registered states by formal charge
+(all states when omitted; charge 0 includes zwitterions). ``group_by: state`` (default)
+calculates every selected state separately. ``group_by: charge`` pools the COSMO files of
+all registered states sharing a formal charge into one solute ensemble per compound and
+charge; its whole-molecule results are stored under the group label (e.g.
+``mol | mol_ZH``, a single state's name for one-member groups) and per-conformer results
+on the original conformer files. Missing COSMO files are skipped with a warning;
+a scope is calculated whenever at least one COSMO file is available. The group label
+continues to identify all selected states, even if some have no available COSMO files.
+Use a distinct ``property_prefix`` (e.g. ``ensemble_``) to keep grouped results apart
+from per-state results of the same task.
 """
 
 import logging
@@ -12,16 +24,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from jsonargparse import ActionConfigFile, ArgumentParser  # type: ignore[attr-defined]
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from qm_atlas.command_line.base_config import (
     BaseInterfaceConfig,
     SubmissionConfig,
     apply_software_config,
+    extract_cpd_dirs,
     extract_worker_paths,
     setup_logging,
 )
 from qm_atlas.command_line.file_interface import compound_dir, task_files
+from qm_atlas.command_line.file_interface.submission_files import WorkerPath
 from qm_atlas.command_line.utils import submission
 from qm_atlas.command_line.utils.check_results import check_cosmotherm_calculation
 from qm_atlas.command_line.utils.output_names import (
@@ -46,8 +60,30 @@ OPTIONS_REGISTRY = {
 }
 
 
+class CosmoStateSelection(BaseModel):
+    """Registered states to calculate, selected by formal charge."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    charges: list[int] | None = Field(
+        default=None,
+        description="Formal charges of the registered states to calculate (0 includes "
+        "zwitterions); all registered states when omitted",
+    )
+
+
 class CosmoPropertyOptions(BaseModel):
 
+    states: CosmoStateSelection = Field(
+        default_factory=CosmoStateSelection,
+        description="Registered states to calculate, selected by formal charge.",
+    )
+    group_by: Literal["state", "charge"] = Field(
+        default="state",
+        description="'state': calculate each selected state separately. 'charge': pool the "
+        "COSMO files of all selected states with the same formal charge into one solute "
+        "ensemble per compound and charge, stored under the group label (e.g. 'mol | mol_ZH').",
+    )
     calculation_tasks: list[cosmo_properties.CosmoTaskConfig] = Field(
         default_factory=list, description="List of COSMO calculation tasks to perform."
     )
@@ -196,8 +232,7 @@ def run_local(config: CosmoPropertyInterfaceConfig) -> None:
         "datefmt": "%Y-%m-%d %H:%M:%S",
     }
 
-    worker_paths = extract_worker_paths(config.input, workflow_type="cosmotherm_properties")
-
+    worker_paths = get_worker_paths(config)
     prev_log_file = None
     try:
         for cpd_dir, sdf_file, log_file in worker_paths:
@@ -229,27 +264,140 @@ def run_local(config: CosmoPropertyInterfaceConfig) -> None:
         task_files.close_task_log_handler()
 
 
+def get_state_scopes(
+    cpd_dir: compound_dir.CpdDir, options: CosmoPropertyOptions
+) -> list[list[str]]:
+    """Return the selected state scopes of a compound, each calculated as one ensemble.
+
+    ``group_by: state`` yields one single-state scope per selected state in registry order;
+    ``group_by: charge`` yields one scope per selected formal charge (ascending) with its
+    member states in canonical order.
+    """
+    registry = cpd_dir.registry_handler.get_registry()
+    charges = options.states.charges
+    selected = [
+        name for name, entry in registry.items() if charges is None or entry.charge in charges
+    ]
+    if options.group_by == "state":
+        return [[name] for name in selected]
+    by_charge: dict[int, list[str]] = defaultdict(list)
+    for name in selected:
+        by_charge[registry[name].charge].append(name)
+    return [compound_dir.canonical_state_group(by_charge[charge]) for charge in sorted(by_charge)]
+
+
+def get_cpd_worker_paths(
+    cpd_dir: compound_dir.CpdDir, options: CosmoPropertyOptions
+) -> list[WorkerPath]:
+    """Return one worker path per selected state scope.
+
+    The worker path points to the first registered conformer with an available
+    COSMO file; :func:`run_job` resolves the whole selected scope from it.
+    Scopes without any COSMO files are skipped with a warning.
+    """
+    worker_paths: list[WorkerPath] = []
+    registry = cpd_dir.registry_handler
+    for scope in get_state_scopes(cpd_dir, options):
+        sdf_file = next(
+            (
+                sdf_file
+                for name in scope
+                for sdf_file in registry.get_result_files(name)
+                if cpd_dir.get_associated_cosmo_file(sdf_file).is_file()
+            ),
+            None,
+        )
+        if sdf_file is None:
+            label = compound_dir.state_group_label(scope)
+            _logger.warning(f"No COSMO files found for {label} in {cpd_dir}; skipping.")
+            continue
+        worker_paths.append((cpd_dir, sdf_file, cpd_dir.get_associated_log_file(sdf_file)))
+    return worker_paths
+
+
+def get_worker_paths(config: CosmoPropertyInterfaceConfig) -> list[WorkerPath]:
+    """Return the worker paths of the selected state scopes.
+
+    Task-control files already contain one worker path per scope, written by
+    :func:`submit` before the work was split into task-array slices.
+    """
+    if config.input.task_control_file is not None:
+        return extract_worker_paths(config.input, workflow_type="cosmotherm_properties")
+    options = config.cosmo_property_options
+    return [
+        worker_path
+        for cpd_dir in extract_cpd_dirs(config.input)
+        for worker_path in get_cpd_worker_paths(cpd_dir, options)
+    ]
+
+
+def resolve_state_scope(
+    cpd_dir: compound_dir.CpdDir, sdf_file: Path, options: CosmoPropertyOptions
+) -> list[str]:
+    """Return the selected state scope containing the state that owns *sdf_file*.
+
+    Raises:
+        ValueError: If the owning state is not selected by ``states.charges``.
+    """
+    state_name = cpd_dir.find_state_by_file(sdf_file)
+    if options.group_by == "state" and options.states.charges is None:
+        return [state_name]
+    for scope in get_state_scopes(cpd_dir, options):
+        if state_name in scope:
+            return scope
+    raise ValueError(
+        f"State {state_name} of {sdf_file} is not selected by cosmo_property_options.states"
+    )
+
+
+def collect_scope_cosmo_files(
+    cpd_dir: compound_dir.CpdDir, scope: list[str]
+) -> tuple[list[Path], list[Path]]:
+    """Return available COSMO files of *scope* and their corresponding SDF paths.
+
+    Missing COSMO files and states with none are skipped with warnings. As in
+    ``cosmo_pka``, COSMO availability is checked independently of the SDF files.
+
+    Raises:
+        RuntimeError: If no COSMO file is available for the entire scope.
+    """
+    scope_label = compound_dir.state_group_label(scope)
+    cosmo_files: list[Path] = []
+    sdf_files: list[Path] = []
+    for state_name in scope:
+        num_state_files = 0
+        for sdf_file in cpd_dir.registry_handler.get_result_files(state_name):
+            cosmo_file = cpd_dir.get_associated_cosmo_file(sdf_file)
+            if not cosmo_file.is_file():
+                _logger.warning(f"Could not find COSMO file for {sdf_file}, skipping")
+                continue
+
+            cosmo_files.append(cosmo_file)
+            sdf_files.append(sdf_file)
+            num_state_files += 1
+        if num_state_files == 0:
+            _logger.warning(f"No COSMO files available for state {state_name!r}; skipping.")
+    if not cosmo_files:
+        raise RuntimeError(f"No COSMO files found for {scope_label}; no calculation is run.")
+    return cosmo_files, sdf_files
+
+
 def run_job(
     cpd_dir: compound_dir.CpdDir,
     sdf_file: Path,
     config: CosmoPropertyInterfaceConfig,
 ) -> None:
+    """Run all calculation tasks on the state scope of *sdf_file* and store their results.
 
-    _logger.info(f"Working on Molecule {sdf_file.stem}")
+    Raises:
+        RuntimeError: If no COSMO file is available for the scope; no task is run then.
+    """
     cosmo_property_options = config.cosmo_property_options
+    scope = resolve_state_scope(cpd_dir, sdf_file, cosmo_property_options)
+    scope_label = compound_dir.state_group_label(scope)
+    _logger.info(f"Working on {scope_label}")
 
-    cpd_name = cpd_dir.find_state_by_file(sdf_file)
-    sdf_files = cpd_dir.get_result_files(cpd_name)
-
-    cosmo_files = list()
-    cosmo_idx_to_sdf_idx = list()
-    for idx, sdf_file in enumerate(sdf_files):
-        cosmo_file = cpd_dir.get_associated_cosmo_file(sdf_file)
-        if not cosmo_file.exists():
-            _logger.warning(f"Could not find COSMO file for {sdf_file}, skipping")
-            continue
-        cosmo_files.append(cosmo_file)
-        cosmo_idx_to_sdf_idx.append(idx)
+    cosmo_files, cosmo_sdf_files = collect_scope_cosmo_files(cpd_dir, scope)
 
     # Perform COSMO property calculations
     for task_options in cosmo_property_options.calculation_tasks:
@@ -269,15 +417,30 @@ def run_job(
             continue
 
         if isinstance(calculated_results, dict):
-            # Single result (e.g., logP, delta G)
-            cpd_dir.add_properties_to_molecule_csv(cpd_name, calculated_results)
+            # Single result for the whole scope (e.g., logP, delta G)
+            cpd_dir.add_properties_to_molecule_csv(
+                scope if len(scope) > 1 else scope[0], calculated_results
+            )
 
         elif isinstance(calculated_results, list):
             # Multiple results (e.g., descriptors for multiple conformers)
-            for idx, result in enumerate(calculated_results):
-                sdf_idx = cosmo_idx_to_sdf_idx[idx]
-                cpd_dir.add_properties_to_sdf(sdf_files[sdf_idx], result)
-                cpd_dir.add_properties_to_conformer_csv(sdf_files[sdf_idx], result)
+            if len(calculated_results) != len(cosmo_sdf_files):
+                _logger.error(
+                    f"COSMO calculation task {task_options.backend} returned "
+                    f"{len(calculated_results)} results for {len(cosmo_sdf_files)} conformers "
+                    f"of {scope_label}; results are not stored."
+                )
+                continue
+            for conformer_sdf_file, result in zip(cosmo_sdf_files, calculated_results):
+                cpd_dir.add_properties_to_sdf(conformer_sdf_file, result)
+                cpd_dir.add_properties_to_conformer_csv(conformer_sdf_file, result)
+
+        else:
+            _logger.error(
+                f"COSMO calculation task {task_options.backend} returned unsupported results "
+                f"of type {type(calculated_results).__name__}; results are not stored."
+            )
+            continue
 
         _logger.info(f"Finished COSMO calculation task: {task_options.backend}")
 
@@ -294,12 +457,12 @@ def submit(config: CosmoPropertyInterfaceConfig) -> None:
     _logger.info(f"Cores per task: {config.submission_config.cores_per_task}")
     _logger.info(f"Max time: {config.submission_config.max_time}")
 
-    # Extract worker paths (molecules to process)
-    worker_paths = extract_worker_paths(config.input, workflow_type="cosmotherm_properties")
+    # Extract worker paths (one per selected state scope) before splitting them into tasks
+    worker_paths = get_worker_paths(config)
 
     if not worker_paths:
         raise ValueError("No molecules found to process")
-    _logger.info(f"Found {len(worker_paths)} molecules to process")
+    _logger.info(f"Found {len(worker_paths)} state scopes to process")
 
     submission.submit(
         worker_paths=worker_paths,
@@ -308,7 +471,12 @@ def submit(config: CosmoPropertyInterfaceConfig) -> None:
     )
 
     if config.submission_config.wait:
-        check_cosmotherm_calculation(worker_paths, config.cosmo_property_options.calculation_tasks)
+        options = config.cosmo_property_options
+        scope_labels = [
+            compound_dir.state_group_label(resolve_state_scope(cpd_dir, sdf_file, options))
+            for cpd_dir, sdf_file, _log_file in worker_paths
+        ]
+        check_cosmotherm_calculation(worker_paths, options.calculation_tasks, scope_labels)
 
 
 # ---------------------------------------------------------------------------

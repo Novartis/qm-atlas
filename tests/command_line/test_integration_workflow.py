@@ -25,6 +25,7 @@ from qm_atlas.command_line.pages import (
     aggregate_conformer_properties,
     calculate_boltzmann_weights,
     collect,
+    summarize,
 )
 from qm_atlas.command_line.pages.aggregate_conformer_properties import (
     AggregateConformerPropertiesInterfaceConfig,
@@ -38,6 +39,7 @@ from qm_atlas.command_line.pages.calculate_boltzmann_weights import (
     CalculateBoltzmannWeightsInterfaceConfig,
 )
 from qm_atlas.command_line.pages.collect import CollectInterfaceConfig
+from qm_atlas.command_line.pages.summarize import SummarizeInterfaceConfig
 
 GLYCINE_RESOURCE = RESOURCES / "cpd_dir_example" / "glycine"  # glycine, CHEMBL773
 ENERGY = "tm_sp_TotalEnergy(Ht)"
@@ -147,7 +149,8 @@ def test_workflow_boltzmann_aggregate_collect(glycine_results):
         )
     )
 
-    # 3) Collect merged outputs.
+    # 3) Summarize each compound, then collect its saved summaries and results.
+    summarize.main(config=SummarizeInterfaceConfig(input=input_block))
     collect.main(config=CollectInterfaceConfig(input=input_block))
 
     cpd_dir = compound_dir.create_cpd_dir(glycine_results / "glycine")
@@ -157,18 +160,29 @@ def test_workflow_boltzmann_aggregate_collect(glycine_results):
     assert "boltzmann_weight" in conf_df.columns
     assert conf_df["boltzmann_weight"].dropna().sum() == pytest.approx(1.0)
 
-    # Aggregated per-state columns exist in the molecule CSV.
-    mol_df = pd.read_csv(cpd_dir.molecule_csv)
-    row = mol_df[mol_df[compound_dir.STATE_COLUMN] == "glycine"].iloc[0]
-    assert f"{HOMO}_mean" in mol_df.columns
-    assert pd.notna(row[f"{HOMO}_mean"])
-    boltz_cols = [c for c in mol_df.columns if c.startswith(HOMO) and "boltzmann" in c.lower()]
-    assert boltz_cols, "expected a Boltzmann-weighted HOMO aggregation column"
+    stored = compound_dir.read_property_table(cpd_dir.molecule_csv)
+    for output in (f"{HOMO}_mean", f"{HOMO}_boltzmann_mean"):
+        value = compound_dir.find_property_value(stored, "glycine", output)
+        assert value is not None and not compound_dir.is_nan_property_value(value)
 
     # Collected output directory holds the merged artifacts.
     collected = glycine_results / collect_output.OUTPUT_DIR_NAME
     assert (collected / "glycine.sdf").is_file()
     assert (collected / "glycine_properties.csv").is_file()
+    long_summary = pd.read_csv(
+        collected / collect_output.COMBINED_SUMMARY_LONG_CSV, dtype=str, keep_default_na=False
+    )
+    assert list(long_summary.columns) == [
+        collect_output.NAME_COLUMN,
+        *compound_dir.PROPERTY_TABLE_COLUMNS,
+    ]
+    wide_summary = pd.read_csv(
+        collected / collect_output.COMBINED_SUMMARY_WIDE_CSV, dtype=str, keep_default_na=False
+    )
+    assert wide_summary[collect_output.NAME_COLUMN].tolist() == ["glycine"]
+    assert f"state_N_{HOMO}_mean" in wide_summary.columns
+    assert wide_summary["state_N.states"].tolist() == ["glycine"]
+    assert not any("smiles" in column.lower() for column in wide_summary.columns)
 
 
 # ===========================================================================

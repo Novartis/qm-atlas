@@ -1,8 +1,12 @@
 import json
 import logging
+import math
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
 from filelock import FileLock
 from rdkit import Chem
@@ -25,6 +29,10 @@ CSV_MOLECULE_FILE = "{mol_name}_properties.csv"
 CSV_PKA_FILE = "{mol_name}_pka.csv"
 CSV_SOLUBILITY_SCREENING_FILE = "{mol_name}_solubility_screening.csv"
 CSV_COCRYSTAL_SCREENING_FILE = "{mol_name}_cocrystal_screening.csv"
+CSV_SUMMARY_LONG_FILE = "{mol_name}_summary.csv"
+CSV_SUMMARY_WIDE_FILE = "{mol_name}_summary_wide.csv"
+REPRESENTATIVE_STATE_PROPERTY = "Representative_State_Name"
+REPRESENTATIVE_REFERENCE_PROPERTY = "Representative_Reference_ID"
 
 CONFORMER_COLUMN = "Conformation"
 STATE_COLUMN = "State_Name"
@@ -35,6 +43,25 @@ PKA_PARENT_STATES_COLUMN = "Parent_States"
 PKA_CHILD_STATES_COLUMN = "Child_States"
 PKA_ATOM_INDEX_COLUMN = "Atom_Index"
 PKA_STATES_SEPARATOR = "|"  # Separator for list entries in CSV
+# Joins the canonically ordered members of a state group in State_Name, e.g. "mol | mol_ZH".
+STATE_GROUP_SEPARATOR = f" {PKA_STATES_SEPARATOR} "
+
+# Long-form state/reference property table. The first three columns form the row key;
+# an empty Reference_ID denotes a state-wide (not reference-specific) property.
+REFERENCE_ID_COLUMN = "Reference_ID"
+PROPERTY_NAME_COLUMN = "Property_Name"
+PROPERTY_VALUE_COLUMN = "Property_Value"
+PROPERTY_TABLE_COLUMNS = (
+    STATE_COLUMN,
+    REFERENCE_ID_COLUMN,
+    PROPERTY_NAME_COLUMN,
+    PROPERTY_VALUE_COLUMN,
+)
+PROPERTY_KEY_COLUMNS = PROPERTY_TABLE_COLUMNS[:3]
+PROPERTY_NAN_TEXT = "NaN"
+# Reserved by summary companion columns ("<column>.states") and state group labels ("a | b").
+IDENTIFIER_FORBIDDEN_CHARACTERS = (".", PKA_STATES_SEPARATOR)
+PROPERTY_NAME_FORBIDDEN_CHARACTERS = (".",)
 
 INPUT_DIR = "input"
 REFERENCE_DIR = "reference_conformations"
@@ -67,6 +94,12 @@ def _parse_atom_index(row: pd.Series) -> int | None:
         return int(float(text))
     except (TypeError, ValueError):
         return None
+
+
+def _parse_pka_value(value: object) -> float:
+    """Read a pKa value, preserving an empty numeric cell as NaN."""
+    text = str(value).strip()
+    return float(text) if text else float("nan")
 
 
 def canonical_smiles(mol: Chem.Mol) -> str:
@@ -287,6 +320,7 @@ class RegistryHandler:
             description: Optional free-text description.
         """
 
+        validate_identifier(name, "State name")
         with self._registry_file_lock():
             registry = self.get_registry()
             if name in registry:
@@ -301,6 +335,31 @@ class RegistryHandler:
             )
             registry[name] = entry
             self._write(registry)
+
+    def get_compatible_entry(self, name: str, smiles: str, charge: int) -> RegistryEntry | None:
+        """Return the registered state *name* if it has the same chemistry.
+
+        Args:
+            name: State name to look up.
+            smiles: Isomeric canonical SMILES (see :func:`canonical_smiles`).
+            charge: Formal charge.
+
+        Returns:
+            RegistryEntry | None: The existing entry, or ``None`` if *name* is not registered.
+
+        Raises:
+            ValueError: If *name* is registered with a different SMILES or charge.
+        """
+        entry = self.get_registry().get(name)
+        if entry is None:
+            return None
+        if entry.smiles != smiles or entry.charge != charge:
+            raise ValueError(
+                f"State '{name}' is already registered with SMILES '{entry.smiles}' "
+                f"(charge {entry.charge}); refusing to reuse the name for SMILES "
+                f"'{smiles}' (charge {charge}). Rename the conflicting input."
+            )
+        return entry
 
     # -- result files ---------------------------------------------------------
 
@@ -611,7 +670,7 @@ class CpdDir:
     -- cpd_dir
       |
       | registry.json (information about states, inputs, references, and results)
-      | {compound}_properties.csv (conformer-averaged properties for all states)
+      | {compound}_properties.csv (long-form state/reference properties)
       | {compound}_conformer_properties.csv (conformer-dependent properties)
       | {compound}_pka.csv (information about calculated pKa values for the compound)
       |-- input (input files for each tautomer/protonation state)
@@ -647,6 +706,8 @@ class CpdDir:
         self.cocrystal_screening_csv = self.dir / CSV_COCRYSTAL_SCREENING_FILE.format(
             mol_name=self.cpd_name
         )
+        self.summary_csv = self.dir / CSV_SUMMARY_LONG_FILE.format(mol_name=self.cpd_name)
+        self.summary_wide_csv = self.dir / CSV_SUMMARY_WIDE_FILE.format(mol_name=self.cpd_name)
 
     def initialize(self):
         """Initialize the compound directory by creating necessary subdirectories and files."""
@@ -671,25 +732,37 @@ class CpdDir:
         """Add an input structure to the input/ subdirectory and register it
         in registry.json.
 
+        A state that is already registered under the same name with identical
+        chemistry is reused: its input and results are left unchanged.
+
         Args:
             mol (Chem.Mol): The molecule to add as input.
             overwrite (bool): Whether to overwrite an existing file. Defaults to False.
 
         Returns:
-            Path: The path to the written sdf file.
+            Path: The path to the written (or reused) input sdf file.
 
         Raises:
-            ValueError: If the molecule does not have a _Name property set, or if a file
-                with the same name already exists and overwrite is False.
+            ValueError: If the molecule does not have a _Name property set, its name
+                contains a reserved delimiter, or the name is already registered
+                with different chemistry.
         """
         if not self.input_dir.is_dir():
             self.initialize()
 
         if not mol.HasProp("_Name"):
             raise ValueError("Input molecule must have a _Name property set")
-        mol_name = mol.GetProp("_Name")
+        mol_name = validate_identifier(mol.GetProp("_Name"), "State name")
         charge = Chem.rdmolops.GetFormalCharge(mol)
-        smiles = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True, canonical=True)
+        smiles = canonical_smiles(mol)
+
+        existing_entry = self.registry_handler.get_compatible_entry(mol_name, smiles, charge)
+        if existing_entry is not None:
+            _logger.info(
+                f"State '{mol_name}' is already registered with identical chemistry; "
+                f"reusing it without changing its input or results"
+            )
+            return existing_entry.input_file
 
         sdf_file = self.input_dir / f"{mol_name}.sdf"
 
@@ -782,14 +855,20 @@ class CpdDir:
         self,
         mol: Chem.Mol,
         conf_id: int,
+        state_name: str | None = None,
+        input_name: str | None = None,
     ) -> Path:
         """Sets a reference structure for the compound directory.
 
         Reference conformations are stored in the reference_conformations/
         subdirectory with the naming convention {compound}_{REF_NAME_ADDITION}_{N}.sdf.
+        Every call allocates a new reference; the file stem is its ``Reference_ID``.
 
         Args:
             mol (Chem.Mol): The molecule to use as a reference
+            conf_id (int): The conformer of *mol* to register.
+            state_name (str | None): Owning state; resolved chemically when omitted.
+            input_name (str | None): ``Input_Name`` to store; defaults to ``_Name``.
         """
         if not self.reference_dir.is_dir():
             self.initialize()
@@ -798,16 +877,19 @@ class CpdDir:
         if conf_id not in conf_ids:
             raise ValueError("Provided Molecule does not contain the provided conf_id")
 
-        mol_name = self.find_state_by_mol(mol)
-        ref_input_sdf = self.registry_handler.add_reference_input(mol_name)
+        if state_name is None:
+            state_name = self.find_state_by_mol(mol)
+        ref_input_sdf = self.registry_handler.add_reference_input(state_name)
 
         # Preserve the original input name as a property so the origin of this
         # reference conformation stays traceable after the file is renamed to
         # the state-based convention. Written on a copy to avoid mutating the
         # caller's molecule.
         write_mol = Chem.Mol(mol)
-        if not write_mol.HasProp(INPUT_NAME_PROPERTY) and write_mol.HasProp("_Name"):
-            write_mol.SetProp(INPUT_NAME_PROPERTY, write_mol.GetProp("_Name"))
+        if input_name is None and write_mol.HasProp("_Name"):
+            input_name = write_mol.GetProp("_Name")
+        if not write_mol.HasProp(INPUT_NAME_PROPERTY) and input_name is not None:
+            write_mol.SetProp(INPUT_NAME_PROPERTY, input_name)
 
         format_utils.write_sdf(write_mol, ref_input_sdf, conf_ids=[conf_id])
         return ref_input_sdf
@@ -971,6 +1053,21 @@ class CpdDir:
         """
         return self.registry_handler.get_reference_inputs(state_name)
 
+    def get_reference_ids(self, state_name: str) -> list[str]:
+        """Returns the reference IDs (reference input file stems) of a state in registry order."""
+        return [reference_input.stem for reference_input in self.get_reference_inputs(state_name)]
+
+    def get_reference_input(self, state_name: str, reference_id: str) -> Path:
+        """Returns the reference input file identified by *reference_id*.
+
+        Raises:
+            ValueError: If the state or the reference is not registered.
+        """
+        for reference_input in self.get_reference_inputs(state_name):
+            if reference_input.stem == reference_id:
+                return reference_input
+        raise ValueError(f"Reference '{reference_id}' is not registered for state '{state_name}'")
+
     def get_reference_results(self, state_name: str, reference_input_file: Path) -> list[Path]:
         """Returns all results associated with a reference input.
 
@@ -1110,12 +1207,50 @@ class CpdDir:
 
             format_utils.write_sdf(mol, sdf_file, use_v2000=False, conf_ids=get_conf_ids(mol))
 
+    def _owned_representative_file(
+        self, state_name: str, output_suffix: str, reference_id: str
+    ) -> Path:
+        """Resolve a representative path, rejecting an existing file owned by another entity."""
+        if reference_id:
+            self.get_reference_input(state_name, reference_id)
+        representative_name = validate_identifier(
+            f"{reference_id or state_name}{output_suffix}", "Representative name"
+        )
+        sdf_file = self.dir / f"{representative_name}.sdf"
+        if sdf_file.exists():
+            existing = self.extract_mol(sdf_file)
+            owner = tuple(
+                existing.GetProp(key) if existing.HasProp(key) else ""
+                for key in (REPRESENTATIVE_STATE_PROPERTY, REPRESENTATIVE_REFERENCE_PROPERTY)
+            )
+            if owner != (state_name, reference_id):
+                raise ValueError(
+                    f"Representative file '{sdf_file.name}' belongs to state/reference {owner}, "
+                    f"not {(state_name, reference_id)}; refusing to overwrite or remove it. "
+                    f"Choose a different output_suffix."
+                )
+        return sdf_file
+
+    def remove_representative_structure(
+        self,
+        state_name: str,
+        output_suffix: str = "_representative",
+        reference_id: str | None = None,
+    ) -> bool:
+        """Remove only this state's or reference's owned representative, if present."""
+        sdf_file = self._owned_representative_file(state_name, output_suffix, reference_id or "")
+        if not sdf_file.exists():
+            return False
+        sdf_file.unlink()
+        return True
+
     def add_representative_structure(
         self,
         state_name: str,
         mol: Chem.Mol,
         property_dict: dict[str, Property],
         output_suffix: str = "_representative",
+        reference_id: str | None = None,
     ) -> Path:
         """Write a single representative structure SDF for a state.
 
@@ -1132,17 +1267,24 @@ class CpdDir:
             property_dict (dict[str, Property]): Properties to stamp onto the mol.
             output_suffix (str): Suffix appended to the state name for the file
                 and the molecule ``_Name``.
+            reference_id (str | None): Registered reference of *state_name*; its
+                representative is named ``{reference_id}{output_suffix}.sdf``.
 
         Returns:
             Path: The path to the written representative SDF file.
         """
+        reference_id = reference_id or ""
+        sdf_file = self._owned_representative_file(state_name, output_suffix, reference_id)
+        representative_name = sdf_file.stem
+
         write_mol = Chem.Mol(mol)
-        representative_name = f"{state_name}{output_suffix}"
         write_mol.SetProp("_Name", representative_name)
+        write_mol.SetProp(REPRESENTATIVE_STATE_PROPERTY, state_name)
+        if reference_id:
+            write_mol.SetProp(REPRESENTATIVE_REFERENCE_PROPERTY, reference_id)
         for property_key, property_val in property_dict.items():
             property_val.set_property_on_mol(write_mol, property_key)
 
-        sdf_file = self.dir / f"{representative_name}.sdf"
         format_utils.write_sdf(
             write_mol, sdf_file, use_v2000=False, conf_ids=get_conf_ids(write_mol)
         )
@@ -1177,31 +1319,68 @@ class CpdDir:
 
     def add_properties_to_molecule_csv(
         self,
-        state_name: str,
+        state_name: str | Sequence[str],
         property_dict: dict[str, Property],
+        reference_id: str | None = None,
     ):
-        """add calculated properties to a csv file.
+        """Upsert state, state-group, or reference properties into the long-form molecule CSV.
+
+        Rows are keyed by ``(State_Name, Reference_ID, Property_Name)``: a matching
+        row has its value replaced, otherwise a row is appended. Unavailable values
+        are stored as ``NaN``; non-scalar values are JSON-serialised.
 
         Args:
-            state_name (str):
-                The name of the state corresponding to the molecule.
+            state_name (str | Sequence[str]):
+                The registered state the properties belong to, or the registered member
+                states of a jointly calculated group. A group is stored under its
+                :func:`state_group_label`; a single-member group under the state name.
             property_dict (dict[str, Property]):
                 dictionary mapping names of properties to their values. The values are Property
                 objects which know how to set themselves on the mol.
+            reference_id (str | None):
+                Reference ID (reference input file stem, see :meth:`get_reference_ids`)
+                for reference-specific values. ``None`` or ``""`` stores state-wide values.
+
+        Raises:
+            ValueError: If a state or the reference is not registered, a group is given
+                a reference, or a property name contains a reserved delimiter.
         """
+        reference_id = reference_id or ""
+        if not isinstance(state_name, str):
+            if reference_id:
+                raise ValueError("State group properties cannot be reference-specific")
+            members = canonical_state_group(state_name)
+            for member in members:
+                self.registry_handler.get_entry(member)
+            state_name = state_group_label(members)
+        else:
+            validate_identifier(state_name, "State name")
+            if reference_id:
+                self.get_reference_input(state_name, reference_id)
+            else:
+                self.registry_handler.get_entry(state_name)
+
+        rows = [
+            (
+                state_name,
+                reference_id,
+                validate_property_name(property_key),
+                serialize_property_value(property_val.get_property_value()),
+            )
+            for property_key, property_val in property_dict.items()
+        ]
+        if not rows:
+            return
+
         lock_file = self.molecule_csv.with_suffix(".csv.lock")
         lock = FileLock(lock_file)
         with lock:
-            mol_df = read_csv(self.molecule_csv)
-            for property_key, property_val in property_dict.items():
-                mol_df = add_property_to_dataframe(
-                    mol_df,
-                    state_name,
-                    property_key,
-                    property_val.get_property_value(),
-                    identifier_col=STATE_COLUMN,
-                )
-            write_csv(mol_df, self.molecule_csv)
+            mol_df = read_property_table(self.molecule_csv)
+            write_property_table(upsert_property_rows(mol_df, rows), self.molecule_csv)
+
+    def read_molecule_properties(self) -> pd.DataFrame:
+        """Return the long-form state/reference property table (all cells as text)."""
+        return read_property_table(self.molecule_csv)
 
     # ----- pKa CSV handling methods below ----
 
@@ -1259,12 +1438,21 @@ class CpdDir:
         return pka_list
 
     def _read_pka_csv(self) -> pd.DataFrame:
-        """Read the pka.csv file into a DataFrame.
+        """Read pKa cells as text; only value and atom-index fields are converted.
 
         Returns:
             pd.DataFrame: The pKa data, or an empty DataFrame if the file does not exist.
         """
-        return read_csv(self.pka_csv)
+        if not self.pka_csv.is_file():
+            return pd.DataFrame()
+        try:
+            pka_df = pd.read_csv(self.pka_csv, dtype=str, keep_default_na=False, na_filter=False)
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+        for column in (PKA_VALUE_COLUMN, PKA_ATOM_INDEX_COLUMN):
+            if column in pka_df.columns:
+                pka_df[column] = pka_df[column].map(_parse_pka_value).astype(float)
+        return pka_df
 
     def _pka_info_to_row(self, pka_info: PkaInfo) -> dict:
         """Convert a PkaInfo object to a dictionary suitable for a DataFrame row.
@@ -1322,7 +1510,7 @@ class CpdDir:
 
         return PkaInfo(
             pka_type=str(row[PKA_TYPE_COLUMN]),
-            pka_value=float(row[PKA_VALUE_COLUMN]),
+            pka_value=_parse_pka_value(row[PKA_VALUE_COLUMN]),
             method=str(row[PKA_METHOD_COLUMN]),
             parent_states=parent_states,
             child_states=child_states,
@@ -1493,6 +1681,217 @@ def add_property_to_dataframe(
     r_property_df = property_df.copy()
     r_property_df.loc[r_property_df[identifier_col] == identifier, property_name] = property_value
     return r_property_df
+
+
+def validate_identifier(identifier: str, kind: str = "Identifier") -> str:
+    """Reject state/reference identifiers that collide with summary delimiters.
+
+    Returns:
+        str: The unchanged identifier.
+
+    Raises:
+        ValueError: If the identifier is empty or contains ``.`` or ``|``.
+    """
+    if not isinstance(identifier, str) or identifier == "":
+        raise ValueError(f"{kind} must be a non-empty string, got {identifier!r}")
+    forbidden = [char for char in IDENTIFIER_FORBIDDEN_CHARACTERS if char in identifier]
+    if forbidden:
+        raise ValueError(
+            f"{kind} '{identifier}' contains reserved character(s) {forbidden}: '.' and '|' "
+            f"mark summary companion columns and separate state group members. Rename it "
+            f"without these characters."
+        )
+    return identifier
+
+
+def canonical_state_group(state_names: Iterable[str]) -> list[str]:
+    """Return the validated, de-duplicated members of a state group in canonical (sorted) order.
+
+    Raises:
+        ValueError: If the group is empty or a member contains ``.`` or ``|``.
+    """
+    members = sorted({validate_identifier(name, "State name") for name in state_names})
+    if not members:
+        raise ValueError("A state group needs at least one state")
+    return members
+
+
+def state_group_label(state_names: Iterable[str]) -> str:
+    """Return the ``State_Name`` of a state group, e.g. ``mol | mol_ZH``.
+
+    Members are ordered canonically, so input order does not change the label. A
+    single-member group is labelled with the state name itself.
+    """
+    return STATE_GROUP_SEPARATOR.join(canonical_state_group(state_names))
+
+
+def parse_state_group_label(label: str) -> list[str]:
+    """Return the members of a multi-state group label written by :func:`state_group_label`.
+
+    Raises:
+        ValueError: If *label* is not the canonical label of at least two distinct states.
+    """
+    members = label.split(STATE_GROUP_SEPARATOR)
+    try:
+        canonical = state_group_label(members)
+    except ValueError as exc:
+        raise ValueError(f"Malformed state group label '{label}': {exc}") from exc
+    if len(members) < 2 or canonical != label:
+        raise ValueError(
+            f"Malformed state group label '{label}': expected distinct states sorted and "
+            f"joined by '{STATE_GROUP_SEPARATOR}'"
+        )
+    return members
+
+
+def validate_property_name(property_name: str) -> str:
+    """Reject property names that collide with the ``<column>.<companion>`` summary columns.
+
+    Returns:
+        str: The unchanged property name.
+
+    Raises:
+        ValueError: If the name is empty or contains ``.``.
+    """
+    if not isinstance(property_name, str) or property_name == "":
+        raise ValueError(f"Property name must be a non-empty string, got {property_name!r}")
+    if any(char in property_name for char in PROPERTY_NAME_FORBIDDEN_CHARACTERS):
+        raise ValueError(
+            f"Property name '{property_name}' contains '.', which marks companion columns "
+            f"in summaries. Choose a name without '.'."
+        )
+    return property_name
+
+
+def _json_key(key: Any) -> Any:
+    if isinstance(key, tuple):
+        # Same "i-j" convention as BondBasedProperty in SDF files.
+        return "-".join(str(int(idx)) for idx in sorted(key))
+    if isinstance(key, np.generic):
+        return key.item()
+    return key
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Cannot serialise property value of type {type(value).__name__}")
+
+
+def serialize_property_value(value: Any) -> str:
+    """Convert a property value into its ``Property_Value`` text.
+
+    Numbers keep their numeric text, unavailable values (``None``/NaN) become
+    ``NaN``, strings are stored unchanged, and non-scalar values (arrays, atom
+    lists, bond dictionaries) are JSON-serialised.
+    """
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    if value is None:
+        return PROPERTY_NAN_TEXT
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value))
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return PROPERTY_NAN_TEXT if math.isnan(value) else repr(float(value))
+    if isinstance(value, dict):
+        value = {_json_key(key): item for key, item in value.items()}
+    return json.dumps(value, default=_json_default)
+
+
+def parse_property_value(text: str) -> float | str:
+    """Interpret a ``Property_Value`` cell: numeric text (including ``NaN``) becomes a
+    float; any other text, such as JSON-serialised arrays, is returned unchanged."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def is_nan_property_value(text: str) -> bool:
+    """Whether a ``Property_Value`` cell denotes an unavailable (NaN) value."""
+    value = parse_property_value(text)
+    return isinstance(value, float) and math.isnan(value)
+
+
+def read_property_table(csv_path: Path) -> pd.DataFrame:
+    """Read a long-form state/reference property table with every cell kept as text.
+
+    Identifiers such as ``NA`` or ``007``, intentionally empty ``Reference_ID``
+    cells, and explicit ``NaN`` values are preserved exactly.
+
+    Raises:
+        ValueError: If the header differs from :data:`PROPERTY_TABLE_COLUMNS` or a
+            ``(State_Name, Reference_ID, Property_Name)`` key occurs more than once.
+    """
+    empty = pd.DataFrame(columns=list(PROPERTY_TABLE_COLUMNS), dtype=str)
+    if not csv_path.is_file():
+        return empty
+    try:
+        df = pd.read_csv(csv_path, dtype=str, keep_default_na=False, na_filter=False)
+    except pd.errors.EmptyDataError:
+        return empty
+    if list(df.columns) != list(PROPERTY_TABLE_COLUMNS):
+        raise ValueError(
+            f"Property table {csv_path} has columns {list(df.columns)}; "
+            f"expected exactly {list(PROPERTY_TABLE_COLUMNS)}"
+        )
+    duplicated = df.duplicated(subset=list(PROPERTY_KEY_COLUMNS), keep=False)
+    if duplicated.any():
+        duplicate_keys = df.loc[duplicated, list(PROPERTY_KEY_COLUMNS)].values.tolist()
+        raise ValueError(f"Property table {csv_path} has duplicate keys: {duplicate_keys}")
+    return df
+
+
+def upsert_property_rows(
+    property_df: pd.DataFrame,
+    rows: Iterable[tuple[str, str, str, str]],
+) -> pd.DataFrame:
+    """Update rows matching ``(State_Name, Reference_ID, Property_Name)``, else append them.
+
+    Existing row order is preserved; *rows* are ``(state, reference_id, property, value)``.
+    """
+    records = [
+        list(record)
+        for record in property_df[list(PROPERTY_TABLE_COLUMNS)].itertuples(index=False, name=None)
+    ]
+    positions = {tuple(record[:3]): idx for idx, record in enumerate(records)}
+    for row in rows:
+        key = tuple(row[:3])
+        if key in positions:
+            records[positions[key]][3] = row[3]
+        else:
+            positions[key] = len(records)
+            records.append(list(row))
+    return pd.DataFrame(records, columns=list(PROPERTY_TABLE_COLUMNS), dtype=str)
+
+
+def write_property_table(property_df: pd.DataFrame, csv_path: Path):
+    """Write a long-form property table with exactly the four property columns."""
+    property_df[list(PROPERTY_TABLE_COLUMNS)].to_csv(csv_path, index=False)
+
+
+def find_property_value(
+    property_df: pd.DataFrame,
+    state_name: str,
+    property_name: str,
+    reference_id: str = "",
+) -> str | None:
+    """Return the stored ``Property_Value`` text for a key, or ``None`` if the row is absent."""
+    if property_df.empty:
+        return None
+    mask = (
+        (property_df[STATE_COLUMN] == state_name)
+        & (property_df[REFERENCE_ID_COLUMN] == reference_id)
+        & (property_df[PROPERTY_NAME_COLUMN] == property_name)
+    )
+    matches = property_df.loc[mask, PROPERTY_VALUE_COLUMN]
+    return None if matches.empty else str(matches.iloc[0])
 
 
 def read_csv(csv_path: Path) -> pd.DataFrame:
