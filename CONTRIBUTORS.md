@@ -17,6 +17,7 @@ through code, ideas, feedback or scientific input — but who is not listed as a
 - Richard Lewis
 - Henrik Moebitz
 - Patrick Penner
+- Alessio Prunotto
 - Nathan Ricke
 - Paolo Tosco
 - Aniko Udvarhelyi
